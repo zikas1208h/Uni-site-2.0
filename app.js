@@ -308,7 +308,13 @@ for (const [prefix, file] of Object.entries(routeMap)) {
 }
 
 // Health check & root
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
+  if (mongoose.connection.readyState !== 1 && process.env.MONGODB_URI) {
+    await Promise.race([
+      connectDB().catch(() => {}),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]);
+  }
   res.status(200).json({
     status: 'OK',
     timestamp: new Date().toISOString(),
