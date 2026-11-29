@@ -1,5 +1,3 @@
-const ExcelJS = require('exceljs');
-
 const SUPERADMIN_DATASETS = [
   'students',
   'courses',
@@ -95,6 +93,7 @@ const buildExcelBuffer = async ({
   sheets = [],
   isRTL = false,
 }) => {
+  const ExcelJS = require('exceljs');
   const wb = new ExcelJS.Workbook();
   wb.creator = 'HNU University Portal';
   wb.created = new Date(generatedAt);

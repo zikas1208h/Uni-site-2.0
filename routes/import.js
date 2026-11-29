@@ -25,8 +25,6 @@ const parsePDF = async (buffer) => {
   }
 };
 
-const ExcelJS = require('exceljs');
-
 const cellToText = (val) => {
   if (val === null || val === undefined) return '';
   if (val instanceof Date) return val.toISOString().split('T')[0];
@@ -41,6 +39,7 @@ const cellToText = (val) => {
 };
 
 const parseExcel = async (buffer) => {
+  const ExcelJS = require('exceljs');
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buffer);
   const sheet = wb.worksheets[0];

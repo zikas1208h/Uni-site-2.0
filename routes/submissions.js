@@ -2,7 +2,6 @@ const express = require('express');
 const path = require('path');
 const router = express.Router();
 const multer = require('multer');
-const archiver = require('archiver');
 const Submission = require('../models/Submission');
 const Assignment = require('../models/Assignment');
 const Grade = require('../models/Grade');
@@ -284,6 +283,7 @@ router.get('/assignment/:assignmentId/download-all', auth, isAdmin, async (req, 
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${zipName}"`);
 
+    const archiver = require('archiver');
     const archive = archiver('zip', { zlib: { level: 6 } });
     archive.on('error', (err) => { if (!res.headersSent) res.status(500).json({ message: err.message }); });
     archive.pipe(res);

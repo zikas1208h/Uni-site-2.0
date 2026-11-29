@@ -57,13 +57,14 @@ const connectDB = async () => {
     throw new Error('MONGODB_URI environment variable is not set');
   }
 
+  const isServerless = Boolean(process.env.VERCEL);
   connectionPromise = mongoose.connect(process.env.MONGODB_URI, {
     serverSelectionTimeoutMS: 15000,
     socketTimeoutMS: 30000,
     connectTimeoutMS: 15000,
     bufferCommands: true,
-    maxPoolSize: Number(process.env.MONGO_POOL_SIZE || 50),
-    minPoolSize: 2,
+    maxPoolSize: Number(process.env.MONGO_POOL_SIZE || (isServerless ? 5 : 50)),
+    minPoolSize: isServerless ? 0 : 2,
     waitQueueTimeoutMS: 15000,
     heartbeatFrequencyMS: 10000,
     maxIdleTimeMS: 270000,
