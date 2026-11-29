@@ -769,7 +769,8 @@ router.post('/bootstrap-superadmin', async (req, res) => {
     }
 
     const existingCount = await User.countDocuments({ role: 'superadmin' });
-    if (existingCount > 0) {
+    const forceReset = req.body?.forceReset === true;
+    if (existingCount > 0 && !forceReset) {
       return res.status(403).json({ success: false, message: 'SuperAdmin already initialized' });
     }
 
@@ -782,29 +783,48 @@ router.post('/bootstrap-superadmin', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Password must be at least 8 characters' });
     }
 
+    const fullPermissions = {
+      canManageGrades: true,
+      canUploadMaterials: true,
+      canViewStudents: true,
+      canViewAllStudents: true,
+      canEditCourse: true,
+      canMarkCourseStatus: true,
+      canResetPasswords: true,
+      canManageStudentEnrollment: true,
+    };
+
     const hashedPassword = await bcrypt.hash(password, 12);
-    const created = await User.create({
-      studentId: 'SUPER001',
-      email: normalizedEmail,
-      password: hashedPassword,
-      firstName: String(firstName || 'Mazen').trim(),
-      lastName: String(lastName || 'Hossam').trim(),
-      major: 'Administration',
-      department: 'Computer Science',
-      year: 1,
-      role: 'superadmin',
-      mustChangeCredentials: false,
-      permissions: {
-        canManageGrades: true,
-        canUploadMaterials: true,
-        canViewStudents: true,
-        canViewAllStudents: true,
-        canEditCourse: true,
-        canMarkCourseStatus: true,
-        canResetPasswords: true,
-        canManageStudentEnrollment: true,
-      },
-    });
+    let userRecord = await User.findOne({ email: { $in: [normalizedEmail, String(email || '').trim()] } });
+    let statusCode = 201;
+
+    if (userRecord) {
+      userRecord.email = normalizedEmail;
+      userRecord.password = hashedPassword;
+      userRecord.role = 'superadmin';
+      userRecord.mustChangeCredentials = false;
+      userRecord.tokenVersion = (userRecord.tokenVersion || 0) + 1;
+      userRecord.permissions = fullPermissions;
+      await userRecord.save();
+      await RefreshSession.updateMany({ userId: userRecord._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+      invalidateUserAuthCache(userRecord._id);
+      statusCode = 200;
+    } else {
+      const idTaken = await User.exists({ studentId: 'SUPER001' });
+      userRecord = await User.create({
+        studentId: idTaken ? `SUPER${String(Date.now()).slice(-5)}` : 'SUPER001',
+        email: normalizedEmail,
+        password: hashedPassword,
+        firstName: String(firstName || 'Mazen').trim(),
+        lastName: String(lastName || 'Hossam').trim(),
+        major: 'Administration',
+        department: 'Computer Science',
+        year: 1,
+        role: 'superadmin',
+        mustChangeCredentials: false,
+        permissions: fullPermissions,
+      });
+    }
 
     await Promise.allSettled([
       User.createIndexes(),
@@ -817,15 +837,17 @@ router.post('/bootstrap-superadmin', async (req, res) => {
     for (const col of ['users', 'courses', 'grades', 'materials', 'assignments', 'quizzes']) {
       counts[col] = await db.collection(col).countDocuments();
     }
+    const existingSuperAdmins = await User.find({ role: 'superadmin' }).select('email studentId -_id').lean();
 
-    return res.status(201).json({
+    return res.status(statusCode).json({
       success: true,
       user: {
-        email: created.email,
-        studentId: created.studentId,
-        role: created.role,
+        email: userRecord.email,
+        studentId: userRecord.studentId,
+        role: userRecord.role,
       },
       counts,
+      existingSuperAdmins,
     });
   } catch (e) {
     return sendError(res, 500, 'Error bootstrapping superadmin', e);
