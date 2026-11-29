@@ -13,8 +13,16 @@ const sc = require('../utils/serverCache');
 const notificationHub = require('../utils/notificationHub');
 
 const parsePDF = async (buffer) => {
-  const pdfParse = require('pdf-parse/lib/pdf-parse.js');
-  return pdfParse(buffer);
+  const { PDFParse } = require('pdf-parse');
+  const parser = new PDFParse({ data: buffer });
+  try {
+    const result = await parser.getText();
+    return { text: result?.text || '' };
+  } finally {
+    if (typeof parser.destroy === 'function') {
+      await parser.destroy().catch(() => {});
+    }
+  }
 };
 
 const ExcelJS = require('exceljs');

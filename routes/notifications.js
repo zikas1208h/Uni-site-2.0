@@ -9,6 +9,10 @@ const notificationHub = require('../utils/notificationHub');
 // ── GET /notifications/stream — Authenticated simultaneous SSE stream ────────
 router.get('/stream', auth, async (req, res) => {
   try {
+    if (process.env.VERCEL) {
+      res.setHeader('X-Realtime-Mode', 'polling');
+      return res.status(204).end();
+    }
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
