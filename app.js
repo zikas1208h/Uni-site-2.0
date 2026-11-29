@@ -285,27 +285,21 @@ app.use(async (req, res, next) => {
   }
 });
 
-// Routes
-const routeMap = {
-  '/api/auth':          path.join(__dirname, 'routes/auth'),
-  '/api/students':      path.join(__dirname, 'routes/students'),
-  '/api/courses':       path.join(__dirname, 'routes/courses'),
-  '/api/dashboard':     path.join(__dirname, 'routes/dashboard'),
-  '/api/materials':     path.join(__dirname, 'routes/materials'),
-  '/api/grades':        path.join(__dirname, 'routes/grades'),
-  '/api/registration':  path.join(__dirname, 'routes/registration'),
-  '/api/assignments':   path.join(__dirname, 'routes/assignments'),
-  '/api/submissions':   path.join(__dirname, 'routes/submissions'),
-  '/api/notifications': path.join(__dirname, 'routes/notifications'),
-  '/api/quizzes':       path.join(__dirname, 'routes/quizzes'),
-  '/api/schedule':      path.join(__dirname, 'routes/schedule'),
-  '/api/import':        path.join(__dirname, 'routes/import'),
-  '/api/export':        path.join(__dirname, 'routes/export'),
-};
-
-for (const [prefix, file] of Object.entries(routeMap)) {
-  app.use(prefix, require(file));
-}
+// Routes (explicit static requires so Vercel @vercel/nft bundles every route module)
+app.use('/api/auth',          require('./routes/auth'));
+app.use('/api/students',      require('./routes/students'));
+app.use('/api/courses',       require('./routes/courses'));
+app.use('/api/dashboard',     require('./routes/dashboard'));
+app.use('/api/materials',     require('./routes/materials'));
+app.use('/api/grades',        require('./routes/grades'));
+app.use('/api/registration',  require('./routes/registration'));
+app.use('/api/assignments',   require('./routes/assignments'));
+app.use('/api/submissions',   require('./routes/submissions'));
+app.use('/api/notifications', require('./routes/notifications'));
+app.use('/api/quizzes',       require('./routes/quizzes'));
+app.use('/api/schedule',      require('./routes/schedule'));
+app.use('/api/import',        require('./routes/import'));
+app.use('/api/export',        require('./routes/export'));
 
 // Health check & root
 app.get('/health', async (req, res) => {

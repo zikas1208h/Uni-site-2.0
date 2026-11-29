@@ -46,7 +46,7 @@
     "zod": "^4.6.7"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "devDependencies": {
     "@faker-js/faker": "^10.3.0",
