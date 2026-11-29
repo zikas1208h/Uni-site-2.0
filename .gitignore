@@ -1,11 +1,13 @@
 .env
+.env.*
+!.env.example
 node_modules/
 uploads/
 *.log
 .DS_Store
 .vercel
 
-# Debug / output / temp files
+# Debug / output / temp / credential scripts
 *.txt
 *.bak
 check-*.js
@@ -24,9 +26,19 @@ push-env*.js
 push-env*.ps1
 set-vercel-env*.js
 set-vercel-env*.ps1
+set-cloudinary*.js
+smtp-test*.js
+upgrade-*.js
 seed-*.js
 seed.js
 seed-advanced.js
 cleanup-*.js
 server-optimized.js.bak
 server-simple.js
+
+# Coverage, IDE, & OS files
+coverage/
+.idea/
+.claude/
+Thumbs.db
+npm-debug.log*

@@ -31,17 +31,17 @@ async function ensureIndexes() {
     },
 
     // ── Grades ────────────────────────────────────────────────────────────────
-    // GPA query: find all grades for student
+    // GPA query: find all finalized grades for student
     {
       col: 'grades',
-      index: { student: 1, isFinalized: 1 },
-      opts: { name: 'student_finalized', background: true },
+      index: { student: 1, 'semesterGrade.isFinalized': 1 },
+      opts: { name: 'student_semester_finalized', background: true },
     },
     // Admin grade stats: aggregate by course
     {
       col: 'grades',
-      index: { course: 1, grade: 1 },
-      opts: { name: 'course_grade_dist', background: true },
+      index: { course: 1, 'semesterGrade.grade': 1 },
+      opts: { name: 'course_semester_grade_dist', background: true },
     },
     // Student grade history by semester
     {
@@ -109,11 +109,50 @@ async function ensureIndexes() {
       index: { role: 1, createdAt: -1 },
       opts: { name: 'role_date', background: true },
     },
+    {
+      col: 'users',
+      index: { role: 1, lectureGroup: 1, section: 1 },
+      opts: { name: 'role_group_section', background: true },
+    },
     // Enrollment queries (who is in a course)
     {
       col: 'users',
       index: { enrolledCourses: 1 },
       opts: { name: 'enrolledCourses', background: true },
+    },
+
+    // ── Quizzes & Anti-Cheat Attempts ────────────────────────────────────────
+    {
+      col: 'quizzes',
+      index: { course: 1, isPublished: 1, endTime: 1 },
+      opts: { name: 'course_published_end', background: true },
+    },
+    {
+      col: 'quizattempts',
+      index: { quiz: 1, student: 1, attemptNumber: -1 },
+      opts: { name: 'quiz_student_attempt', background: true },
+    },
+    {
+      col: 'quizattempts',
+      index: { course: 1, flagged: -1, submittedAt: -1 },
+      opts: { name: 'course_flagged_submitted', background: true },
+    },
+
+    // ── Audit Logs ────────────────────────────────────────────────────────────
+    {
+      col: 'auditlogs',
+      index: { createdAt: -1 },
+      opts: { name: 'audit_createdAt_desc', background: true },
+    },
+    {
+      col: 'auditlogs',
+      index: { actor: 1, createdAt: -1 },
+      opts: { name: 'audit_actor_createdAt', background: true },
+    },
+    {
+      col: 'auditlogs',
+      index: { action: 1, createdAt: -1 },
+      opts: { name: 'audit_action_createdAt', background: true },
     },
 
     // ── Courses ───────────────────────────────────────────────────────────────
@@ -151,7 +190,7 @@ async function ensureIndexes() {
 
   // Check collection stats
   console.log('\n📦 Collection sizes:');
-  for (const col of ['notifications','grades','submissions','materials','assignments','users','courses']) {
+  for (const col of ['notifications','grades','submissions','materials','assignments','users','courses','quizzes','quizattempts','auditlogs']) {
     try {
       const stats = await db.collection(col).estimatedDocumentCount();
       console.log(`  ${col}: ~${stats.toLocaleString()} documents`);

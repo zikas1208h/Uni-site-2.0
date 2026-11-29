@@ -1,57 +1,53 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const Course = require('../models/Course');
 const User = require('../models/User');
 const Grade = require('../models/Grade');
-const { auth, isAdmin, requireSuperAdmin, isSuperAdmin } = require('../middleware/auth');
+const RegistrationPeriod = require('../models/RegistrationPeriod');
+const { auth, isAdmin, requireSuperAdmin, isSuperAdmin, invalidateUserAuthCache } = require('../middleware/auth');
+const { validateBody } = require('../middleware/validate');
+const { createCourseSchema } = require('../validation/schemas');
 const { sendError } = require('../utils/errorResponse');
+const sc = require('../utils/serverCache');
+const {
+  getEffectiveGrade,
+  computeStudentCGPA,
+  getCreditHoursLimit,
+  getAcademicStanding,
+} = require('../utils/gradeHelpers');
 
-// Helper: determine if a grade counts toward CGPA
-// Handles old records (isFinalized undefined) by inspecting actual data
-const isGradeFinalized = (g) => {
-  if (g.isFinalized === true)  return true;
-  if (g.isFinalized === false) return false;
-  // Legacy grade — inspect data
-  const comps = g.components || [];
-  if (comps.length > 0) return comps.some(c => c.type === 'final' && c.score != null);
-  if (g.finalScore != null) return true;
-  if (g.quizScore != null || g.assignmentScore != null) return false;
-  return true; // manual grade, no scores
+const pickFields = (obj, allowed) => {
+  const out = {};
+  allowed.forEach(k => {
+    if (obj[k] !== undefined) out[k] = obj[k];
+  });
+  return out;
 };
 
-// Helper: calculate CGPA + enrolled credits in ONE query pass
+// Calculate CGPA + enrolled credits in one parallel query pass
 const getStudentCreditInfo = async (studentId) => {
   const [grades, user] = await Promise.all([
-    Grade.find({ student: studentId }).select('gradePoint grade course isRetake isFinalized finalScore quizScore assignmentScore components').populate('course', 'credits').lean(),
-    User.findById(studentId).select('enrolledCourses').populate('enrolledCourses', '_id credits').lean(),
+    Grade.find({ student: studentId })
+      .select('semesterGrade gradePoint grade course isRetake classwork')
+      .populate('course', 'credits')
+      .lean(),
+    User.findById(studentId)
+      .select('enrolledCourses')
+      .populate('enrolledCourses', '_id credits')
+      .lean(),
   ]);
-  let totalPoints = 0, totalCredits = 0;
-  const gradedIds = new Set();
-  (grades || []).forEach(g => {
-    if (g.course?._id) gradedIds.add(g.course._id.toString());
-    if (!g.course?.credits) return;
-    if (g.isRetake && g.gradePoint === 0 && g.grade === 'F') return;
-    if (!isGradeFinalized(g)) return;
-    totalPoints  += g.gradePoint * g.course.credits;
-    totalCredits += g.course.credits;
-  });
-  const cgpa = totalCredits > 0 ? parseFloat((totalPoints / totalCredits).toFixed(2)) : 0;
+
+  const { cgpa, finalizedCourseIds, realGradeCount } = computeStudentCGPA(grades);
+
   let currentCredits = 0;
   (user?.enrolledCourses || []).forEach(c => {
-    if (!gradedIds.has(c._id.toString())) currentCredits += (c.credits || 0);
+    if (!finalizedCourseIds.has(c._id.toString())) {
+      currentCredits += (c.credits || 0);
+    }
   });
-  const realGradeCount = (grades || []).filter(g => !(g.isRetake && g.gradePoint === 0 && g.grade === 'F')).length;
-  return { cgpa, currentCredits, hasNoGrades: realGradeCount === 0 };
-};
 
-// Helper function to get credit hours limit based on CGPA
-// Year-1 students with no grades yet (first term) always get 21 hours
-const getCreditHoursLimit = (cgpa, hasNoGrades = false) => {
-  if (hasNoGrades) return 21;  // First-term Year-1: open enrolment up to 21 hrs
-  if (cgpa >= 3.0) return 21;  // Good Standing / Satisfactory
-  if (cgpa >= 2.0) return 15;  // Pass
-  if (cgpa >= 1.0) return 12;  // Below Average
-  return 9;                    // Probation
+  return { cgpa, currentCredits, hasNoGrades: realGradeCount === 0 };
 };
 
 // Get student's credit hours eligibility
@@ -59,42 +55,50 @@ router.get('/eligibility/credit-hours', auth, async (req, res) => {
   try {
     const { cgpa, currentCredits, hasNoGrades } = await getStudentCreditInfo(req.userId);
     const creditLimit = getCreditHoursLimit(cgpa, hasNoGrades);
-    let status = 'Probation';
-    if (hasNoGrades)      status = 'First Term';
-    else if (cgpa >= 3.4) status = 'Good Standing';
-    else if (cgpa >= 3.0) status = 'Satisfactory';
-    else if (cgpa >= 2.0) status = 'Pass';
-    else if (cgpa >= 1.0) status = 'Below Average';
+    const status = getAcademicStanding(cgpa, hasNoGrades);
+
     res.json({
-      cgpa, status, creditLimit, currentCredits,
+      cgpa,
+      status,
+      creditLimit,
+      currentCredits,
       availableCredits: creditLimit - currentCredits,
       canEnroll: currentCredits < creditLimit,
       eligibilityRules: {
         'First Term (no grades yet)': 21,
-        'Good Standing (CGPA â‰¥ 3.4)': 21,
-        'Satisfactory (CGPA â‰¥ 3.0)': 21,
-        'Pass (CGPA â‰¥ 2.0)': 15,
-        'Below Average (CGPA â‰¥ 1.0)': 12,
-        'Probation (CGPA < 1.0)': 9
-      }
+        'Good Standing (CGPA ≥ 3.4)': 21,
+        'Satisfactory (CGPA ≥ 3.0)': 21,
+        'Pass (CGPA ≥ 2.0)': 15,
+        'Below Average (CGPA ≥ 1.0)': 12,
+        'Probation (CGPA < 1.0)': 9,
+      },
     });
   } catch (error) {
     return sendError(res, 500, 'Error fetching credit hours eligibility', error);
   }
 });
 
-// Get all courses â€” students only see Shared + their major; admins see all
+// Get all courses — students only see Shared + their major; admins see all (cached per role/major)
 router.get('/', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select('role major').lean();
-    let filter = {};
-    if (user.role === 'student') {
-      filter = {
-        status: { $ne: 'completed' },
-        $or: [{ major: 'Shared' }, { major: user.major }, { major: null }, { major: '' }]
-      };
-    }
-    const courses = await Course.find(filter).lean();
+    const isStudent = req.user?.role === 'student';
+    const cacheKey = isStudent
+      ? `courses:list:student:${req.user?.major || 'none'}`
+      : 'courses:list:admin';
+
+    const courses = await sc.getOrSet(cacheKey, async () => {
+      let filter = {};
+      if (isStudent) {
+        filter = {
+          status: { $ne: 'completed' },
+          $or: [{ major: 'Shared' }, { major: req.user?.major }, { major: null }, { major: '' }],
+        };
+      }
+      const query = Course.find(filter);
+      if (isStudent) query.select('-enrolledStudents');
+      return query.lean();
+    }, sc.TTL.COURSES);
+
     res.json(courses);
   } catch (error) {
     return sendError(res, 500, 'Error fetching courses', error);
@@ -104,8 +108,11 @@ router.get('/', auth, async (req, res) => {
 // Get student's enrolled courses
 router.get('/enrolled', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.userId).populate('enrolledCourses');
-    res.json(user.enrolledCourses);
+    const user = await User.findById(req.userId)
+      .select('enrolledCourses')
+      .populate({ path: 'enrolledCourses', select: '-enrolledStudents' })
+      .lean();
+    res.json(user?.enrolledCourses || []);
   } catch (error) {
     return sendError(res, 500, 'Error fetching enrolled courses', error);
   }
@@ -114,7 +121,12 @@ router.get('/enrolled', auth, async (req, res) => {
 // Get course by ID
 router.get('/:id', auth, async (req, res) => {
   try {
-    const course = await Course.findById(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid course ID' });
+    }
+    const query = Course.findById(req.params.id);
+    if (req.user?.role === 'student') query.select('-enrolledStudents');
+    const course = await query.lean();
     if (!course) {
       return res.status(404).json({ message: 'Course not found' });
     }
@@ -125,119 +137,182 @@ router.get('/:id', auth, async (req, res) => {
 });
 
 // Create course (superadmin only)
-router.post('/', auth, requireSuperAdmin, async (req, res) => {
+router.post('/', auth, requireSuperAdmin, validateBody(createCourseSchema), async (req, res) => {
   try {
-    const course = new Course(req.body);
+    const data = pickFields(req.body, [
+      'courseCode', 'courseName', 'description', 'credits', 'instructor',
+      'major', 'prerequisites', 'semester', 'year', 'schedule', 'hasPractical', 'status',
+    ]);
+    const course = new Course(data);
     await course.save();
+    sc.del('courses:');
     res.status(201).json(course);
   } catch (error) {
     return sendError(res, 500, 'Error creating course', error);
   }
 });
 
-// Enroll in course
+// Enroll in course (students only; enforces active registration period, year eligibility, major, credits, prerequisites)
 router.post('/:id/enroll', auth, async (req, res) => {
   try {
-    // Run course + user + grade lookups in parallel
-    const [course, user, existingGrade, realGradeCount] = await Promise.all([
+    if (req.user?.role !== 'student') {
+      return res.status(403).json({ message: 'Only student accounts can self-enroll in courses.' });
+    }
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid course ID' });
+    }
+    const now = new Date();
+    const [course, user, existingGrade, allGrades, activePeriod] = await Promise.all([
       Course.findById(req.params.id).lean(),
       User.findById(req.userId).populate('enrolledCourses', '_id credits'),
       Grade.findOne({ student: req.userId, course: req.params.id }),
-      Grade.countDocuments({
-        student: req.userId,
-        $nor: [{ isRetake: true, gradePoint: 0, grade: 'F' }]
-      }),
+      Grade.find({ student: req.userId })
+        .select('semesterGrade gradePoint grade course isRetake classwork')
+        .populate('course', 'credits courseName courseCode')
+        .lean(),
+      RegistrationPeriod.findOne({
+        isActive: true,
+        startDate: { $lte: now },
+        endDate: { $gte: now },
+      }).lean(),
     ]);
 
+    if (!activePeriod) {
+      return res.status(403).json({ message: 'Course registration is currently closed.' });
+    }
+    if (
+      Array.isArray(activePeriod.allowedYears) &&
+      activePeriod.allowedYears.length > 0 &&
+      !activePeriod.allowedYears.includes(Number(user?.year))
+    ) {
+      return res.status(403).json({
+        message: `Course registration is not open for Year ${user?.year} students during "${activePeriod.name}".`,
+      });
+    }
+
     if (!course) return res.status(404).json({ message: 'Course not found' });
-    if (course.status === 'completed')
+    if (course.status === 'completed') {
       return res.status(400).json({ message: 'This course has been completed and is no longer open for enrollment.' });
+    }
 
     const courseIsShared = !course.major || course.major === 'Shared' || course.major === 'shared';
-    if (!courseIsShared && course.major !== user.major)
+    if (!courseIsShared && course.major !== user.major) {
       return res.status(403).json({ message: `This course is only available for ${course.major} students.` });
+    }
 
     const alreadyEnrolled = user.enrolledCourses.some(c => c._id.toString() === req.params.id);
     if (alreadyEnrolled) return res.status(400).json({ message: 'Already enrolled in this course' });
 
-    // Calculate CGPA and credits in parallel from already-fetched data
-    const gradesForCGPA = await Grade.find({ student: req.userId })
-      .select('gradePoint course isRetake grade isFinalized finalScore quizScore assignmentScore components').populate('course', 'credits').lean();
-
-    let totalPoints = 0, totalCredits = 0;
-    const gradedCourseIds = new Set();
-    gradesForCGPA.forEach(g => {
-      gradedCourseIds.add(g.course?._id?.toString());
-      if (!g.course?.credits) return;
-      if (g.isRetake && g.gradePoint === 0 && g.grade === 'F') return;
-      if (!isGradeFinalized(g)) return;
-      totalPoints  += g.gradePoint * g.course.credits;
-      totalCredits += g.course.credits;
-    });
-    const cgpa = totalCredits > 0 ? parseFloat((totalPoints / totalCredits).toFixed(2)) : 0;
+    // Calculate CGPA and credit usage using unified gradeHelpers
+    const { cgpa, finalizedCourseIds, realGradeCount } = computeStudentCGPA(allGrades);
     const hasNoGrades = realGradeCount === 0;
     const creditLimit = getCreditHoursLimit(cgpa, hasNoGrades);
 
-    // Current enrolled credits (exclude already-graded courses)
     let currentCredits = 0;
     user.enrolledCourses.forEach(c => {
-      if (!gradedCourseIds.has(c._id.toString())) currentCredits += (c.credits || 0);
+      if (!finalizedCourseIds.has(c._id.toString())) currentCredits += (c.credits || 0);
     });
 
     if (currentCredits + course.credits > creditLimit) {
       return res.status(400).json({
         message: 'Cannot enroll: Credit hours limit exceeded',
-        details: { cgpa, creditLimit, currentCredits, courseCredits: course.credits, wouldBe: currentCredits + course.credits, available: creditLimit - currentCredits }
+        details: {
+          cgpa,
+          creditLimit,
+          currentCredits,
+          courseCredits: course.credits,
+          wouldBe: currentCredits + course.credits,
+          available: creditLimit - currentCredits,
+        },
       });
     }
 
-    if (existingGrade && existingGrade.gradePoint >= 2.0)
-      return res.status(400).json({ message: 'You have already completed this course', grade: existingGrade.grade });
-
-    const isRetake = existingGrade && existingGrade.grade === 'F';
-    if (isRetake) {
-      Object.assign(existingGrade, {
-        isRetake: true, previousGrade: existingGrade.grade,
-        retakeAttempt: (existingGrade.retakeAttempt || 1) + 1,
-        grade: 'F', gradePoint: 0,
-        quizScore: null, assignmentScore: null, finalScore: null, components: []
+    const existingEff = getEffectiveGrade(existingGrade);
+    if (existingGrade && existingEff.isFinalized && existingEff.gradePoint >= 2.0) {
+      return res.status(400).json({
+        message: 'You have already completed this course',
+        grade: existingEff.grade,
       });
+    }
+
+    const isRetake = Boolean(existingGrade && existingEff.isFinalized && existingEff.grade === 'F');
+    if (isRetake) {
+      existingGrade.isRetake = true;
+      existingGrade.previousGrade = existingEff.grade;
+      existingGrade.retakeAttempt = (existingGrade.retakeAttempt || 1) + 1;
+      existingGrade.semesterGrade = {
+        finalScore: null,
+        finalMaxScore: 100,
+        practicalScore: null,
+        practicalMaxScore: 100,
+        totalScore: null,
+        grade: null,
+        gradePoint: null,
+        isFinalized: false,
+      };
+      existingGrade.classwork = [];
       await existingGrade.save();
     }
 
-    // Check prerequisites
+    // Check prerequisites using unified effective grade (supports both nested and legacy)
     if (course.prerequisites && course.prerequisites.length > 0) {
-      const passedGrades = await Grade.find({ student: req.userId, gradePoint: { $gte: 1.0 } })
-        .populate('course', 'courseName courseCode').lean();
-      const passedNames = passedGrades.map(g => g.course?.courseName?.toLowerCase().trim()).filter(Boolean);
-      const passedCodes = passedGrades.map(g => g.course?.courseCode?.toLowerCase().trim()).filter(Boolean);
+      const passedNames = [];
+      const passedCodes = [];
+      allGrades.forEach(g => {
+        const eff = getEffectiveGrade(g);
+        if (eff.isFinalized && eff.gradePoint >= 1.0) {
+          if (g.course?.courseName) passedNames.push(g.course.courseName.toLowerCase().trim());
+          if (g.course?.courseCode) passedCodes.push(g.course.courseCode.toLowerCase().trim());
+        }
+      });
+
       const unmet = course.prerequisites.filter(p => {
         const lower = p.toLowerCase().trim();
         if (lower.includes('level') || lower.includes('credit') || lower.includes('completed')) return false;
         return !passedNames.includes(lower) && !passedCodes.includes(lower);
       });
-      if (unmet.length > 0) return res.status(400).json({ message: 'Prerequisites not met', unmetPrerequisites: unmet });
+      if (unmet.length > 0) {
+        return res.status(400).json({ message: 'Prerequisites not met', unmetPrerequisites: unmet });
+      }
     }
 
-    // Save enrollment in parallel
-    await Promise.all([
-      User.findByIdAndUpdate(req.userId, { $addToSet: { enrolledCourses: course._id } }),
-      Course.findByIdAndUpdate(req.params.id, { $addToSet: { enrolledStudents: req.userId } }),
-    ]);
+    // Save enrollment atomically (guards against concurrent double-enrollment clicks)
+    const userUpdate = await User.updateOne(
+      { _id: req.userId, enrolledCourses: { $ne: course._id } },
+      { $addToSet: { enrolledCourses: course._id } }
+    );
+    if (userUpdate.modifiedCount === 0) {
+      return res.status(400).json({ message: 'Already enrolled in this course' });
+    }
+    await Course.updateOne(
+      { _id: req.params.id },
+      { $addToSet: { enrolledStudents: req.userId } }
+    );
 
-    // If course has a practical exam, auto-add the classwork slot to student's grade doc
+    // Auto-add practical classwork slot if course hasPractical
     if (course.hasPractical) {
       try {
         let gradeDoc = await Grade.findOne({ student: req.userId, course: course._id });
         if (!gradeDoc) {
           gradeDoc = new Grade({
-            student: req.userId, course: course._id,
-            semester: course.semester, year: course.year,
+            student: req.userId,
+            course: course._id,
+            semester: course.semester,
+            year: course.year,
+            hasPractical: true,
           });
+        } else {
+          gradeDoc.hasPractical = true;
         }
         const alreadyHasPractical = gradeDoc.classwork.some(e => e.type === 'practical');
         if (!alreadyHasPractical) {
-          gradeDoc.classwork.push({ name: 'Practical Exam', type: 'practical', maxScore: 100, score: null, isGraded: false });
+          gradeDoc.classwork.push({
+            name: 'Practical Exam',
+            type: 'practical',
+            maxScore: 100,
+            score: null,
+            isGraded: false,
+          });
           gradeDoc.markModified('classwork');
           await gradeDoc.save();
         }
@@ -246,18 +321,28 @@ router.post('/:id/enroll', auth, async (req, res) => {
       }
     }
 
+    sc.del(`gpa:${req.userId.toString()}`);
+    sc.del(`dashboard:student:${req.userId.toString()}`);
+    invalidateUserAuthCache(req.userId);
+
     const newTotal = currentCredits + course.credits;
     res.json({
-      message: isRetake ? `Re-enrolled in ${course.courseName}. Note: maximum grade is capped at 83 (B).` : 'Successfully enrolled in course',
+      message: isRetake
+        ? `Re-enrolled in ${course.courseName}. Note: maximum grade is capped at 83 (B).`
+        : 'Successfully enrolled in course',
       isRetake,
       courseDetails: { courseName: course.courseName, credits: course.credits },
-      creditStatus: { cgpa, creditLimit, currentCredits: newTotal, remaining: creditLimit - newTotal }
+      creditStatus: {
+        cgpa,
+        creditLimit,
+        currentCredits: newTotal,
+        remaining: creditLimit - newTotal,
+      },
     });
   } catch (error) {
     return sendError(res, 500, 'Error enrolling in course', error);
   }
 });
-
 
 // Sync practical exam slot for all students (when hasPractical toggled after enrollment)
 router.post('/:id/sync-practical', auth, isAdmin, async (req, res) => {
@@ -269,7 +354,6 @@ router.post('/:id/sync-practical', auth, isAdmin, async (req, res) => {
       return res.status(400).json({ message: 'This course does not have hasPractical enabled.' });
     }
 
-    // Get all students enrolled or with a grade doc for this course
     const [enrolledUsers, grades] = await Promise.all([
       User.find({ role: 'student', enrolledCourses: course._id }, { _id: 1 }).lean(),
       Grade.find({ course: course._id }, { student: 1 }).lean(),
@@ -283,11 +367,25 @@ router.post('/:id/sync-practical', auth, isAdmin, async (req, res) => {
     await Promise.all(studentIds.map(async (sId) => {
       let gradeDoc = await Grade.findOne({ student: sId, course: course._id });
       if (!gradeDoc) {
-        gradeDoc = new Grade({ student: sId, course: course._id, semester: course.semester, year: course.year });
+        gradeDoc = new Grade({
+          student: sId,
+          course: course._id,
+          semester: course.semester,
+          year: course.year,
+          hasPractical: true,
+        });
+      } else {
+        gradeDoc.hasPractical = true;
       }
       const alreadyHasPractical = gradeDoc.classwork.some(e => e.type === 'practical');
       if (!alreadyHasPractical) {
-        gradeDoc.classwork.push({ name: 'Practical Exam', type: 'practical', maxScore: 100, score: null, isGraded: false });
+        gradeDoc.classwork.push({
+          name: 'Practical Exam',
+          type: 'practical',
+          maxScore: 100,
+          score: null,
+          isGraded: false,
+        });
         gradeDoc.markModified('classwork');
         await gradeDoc.save();
         added++;
@@ -295,7 +393,9 @@ router.post('/:id/sync-practical', auth, isAdmin, async (req, res) => {
     }));
 
     res.json({ message: `Practical exam slot added to ${added} student(s).`, total: studentIds.length, added });
-  } catch (e) { return sendError(res, 500, 'Error syncing practical exam', e); }
+  } catch (e) {
+    return sendError(res, 500, 'Error syncing practical exam', e);
+  }
 });
 
 // Mark course as ended / reactivate (superadmin or doctor with canMarkCourseStatus permission)
@@ -314,22 +414,20 @@ router.patch('/:id/status', auth, isAdmin, async (req, res) => {
     if (!['active', 'completed'].includes(status)) {
       return res.status(400).json({ message: 'Status must be "active" or "completed"' });
     }
-    const course = await Course.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true }
-    );
+    const course = await Course.findByIdAndUpdate(req.params.id, { status }, { new: true });
     if (!course) return res.status(404).json({ message: 'Course not found' });
+    sc.del('courses:');
     res.json({ message: `Course marked as ${status}`, course });
   } catch (error) {
     return sendError(res, 500, 'Error updating course status', error);
   }
 });
 
-// Update course (superadmin: all; doctor/assistant: own assigned + canEditCourse permission)
+// Update course (superadmin: whitelisted course fields; doctor/assistant: safe content fields on own assigned courses)
 router.put('/:id', auth, isAdmin, async (req, res) => {
   try {
-    if (!isSuperAdmin(req.user)) {
+    const isSA = isSuperAdmin(req.user);
+    if (!isSA) {
       if (req.user.permissions?.canEditCourse === false) {
         return res.status(403).json({ message: 'You do not have permission to edit courses' });
       }
@@ -338,8 +436,18 @@ router.put('/:id', auth, isAdmin, async (req, res) => {
         return res.status(403).json({ message: 'You do not have access to this course' });
       }
     }
-    const course = await Course.findByIdAndUpdate(req.params.id, req.body, { new: true });
+
+    const allowedFields = isSA
+      ? [
+          'courseCode', 'courseName', 'description', 'credits', 'instructor',
+          'major', 'prerequisites', 'semester', 'year', 'schedule', 'hasPractical', 'status',
+        ]
+      : ['courseName', 'description', 'instructor', 'schedule', 'hasPractical', 'prerequisites'];
+
+    const updates = pickFields(req.body, allowedFields);
+    const course = await Course.findByIdAndUpdate(req.params.id, updates, { new: true });
     if (!course) return res.status(404).json({ message: 'Course not found' });
+    sc.del('courses:');
     res.json(course);
   } catch (error) {
     return sendError(res, 500, 'Error updating course', error);
@@ -353,12 +461,11 @@ router.delete('/:id', auth, requireSuperAdmin, async (req, res) => {
     if (!course) {
       return res.status(404).json({ message: 'Course not found' });
     }
+    sc.del('courses:');
     res.json({ message: 'Course deleted successfully' });
   } catch (error) {
     return sendError(res, 500, 'Error deleting course', error);
   }
 });
 
-
 module.exports = router;
-

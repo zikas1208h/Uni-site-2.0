@@ -80,5 +80,24 @@ const isCloudinaryConfigured = () =>
      process.env.CLOUDINARY_API_KEY &&
      process.env.CLOUDINARY_API_SECRET);
 
-module.exports = { uploadToCloudinary, deleteFromCloudinary, isCloudinaryConfigured };
+/**
+ * In production, require external object storage (Cloudinary) unless explicitly
+ * overridden via ALLOW_DB_FILE_FALLBACK=true to prevent 16MB MongoDB bloat.
+ */
+const assertStorageAvailable = () => {
+  if (isCloudinaryConfigured()) return true;
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DB_FILE_FALLBACK !== 'true') {
+    const err = new Error('External file storage (Cloudinary) is required in production.');
+    err.statusCode = 503;
+    throw err;
+  }
+  return true;
+};
+
+module.exports = {
+  uploadToCloudinary,
+  deleteFromCloudinary,
+  isCloudinaryConfigured,
+  assertStorageAvailable,
+};
 

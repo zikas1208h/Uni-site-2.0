@@ -96,17 +96,22 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
-  otp:       { type: String,  default: null },
-  otpExpiry: { type: Date,    default: null },
+  otp:          { type: String, default: null },
+  otpExpiry:    { type: Date,   default: null },
+  pendingEmail: { type: String, default: null },
+  otpAttempts:  { type: Number, default: 0 },
+  // Token version & password change timestamp for immediate JWT revocation
+  tokenVersion:      { type: Number, default: 0 },
+  passwordChangedAt: { type: Date,   default: null },
 }, {
   timestamps: true
 });
 
 // ── Indexes for fast lookups ──────────────────────────────────────────────
+// Note: studentId and email already have unique indexes defined on the fields above.
 userSchema.index({ role: 1 });
-userSchema.index({ studentId: 1 });
-userSchema.index({ email: 1 });
 userSchema.index({ role: 1, major: 1 });
+userSchema.index({ role: 1, lectureGroup: 1, section: 1 });
 userSchema.index({ enrolledCourses: 1 });
 
 // Virtual full name

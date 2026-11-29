@@ -1,57 +1,57 @@
 /**
  * Cluster entry point — University Portal Backend
  *
- * Spawns one worker process per CPU core so ALL cores on the Railway
- * machine are used instead of just one.
- *
- * Architecture:
- *   Primary process  → only manages workers (fork / respawn on crash)
- *   Worker processes → each runs the full Express + Mongoose app
- *
- * Result on Railway Pro (8 vCPU):
- *   8 independent Node.js processes, each with their own event loop.
- *   Throughput goes from ~150 req/sec → ~1,200 req/sec.
- *   bcrypt login rush: 8× more capacity (each worker hashes independently).
- *
- * node-cache NOTE:
- *   Each worker has its own in-memory cache — that's fine.
- *   Cache misses cost one extra DB query. At 5k students this is negligible.
- *   If you ever need a shared cache across workers, swap node-cache for Redis.
+ * Spawns worker processes (capped at 2 to fit memory limits) with crash-loop protection.
  */
 
 const cluster = require('cluster');
 const os      = require('os');
+const clusterBus = require('./utils/clusterBus');
 
-// Cap at 2 workers to stay within Railway's memory limit.
-// WEB_CONCURRENCY is set by Railway Pro plans — respect it but still cap at 2.
+const MAX_WORKERS = Number(process.env.MAX_WORKERS || 4);
+
 const NUM_WORKERS = Math.min(
-  2,
+  MAX_WORKERS,
   process.env.WEB_CONCURRENCY
     ? parseInt(process.env.WEB_CONCURRENCY, 10)
     : Math.max(1, os.cpus().length)
 );
 
+const CRASH_WINDOW_MS = 60_000;
+const MAX_CRASHES_IN_WINDOW = 5;
+
 if (cluster.isPrimary) {
   console.log(`\n🚀 Primary ${process.pid} — forking ${NUM_WORKERS} worker(s)\n`);
+  clusterBus.attachPrimaryRelay(cluster);
 
-  // Fork workers
   for (let i = 0; i < NUM_WORKERS; i++) {
     cluster.fork();
   }
 
-  // Auto-respawn dead workers — keeps the app alive even if one worker crashes
+  let crashTimestamps = [];
+
   cluster.on('exit', (worker, code, signal) => {
+    const now = Date.now();
+    crashTimestamps = crashTimestamps.filter(ts => now - ts < CRASH_WINDOW_MS);
+    crashTimestamps.push(now);
+
     const reason = signal || code;
-    console.warn(`⚠️  Worker ${worker.process.pid} died (${reason}) — respawning…`);
-    cluster.fork();
+    if (crashTimestamps.length > MAX_CRASHES_IN_WINDOW) {
+      console.error(
+        `🛑 Worker ${worker.process.pid} died (${reason}). Crash loop detected (${crashTimestamps.length} exits in ${CRASH_WINDOW_MS / 1000}s) — halting respawns.`
+      );
+      return;
+    }
+
+    const delayMs = Math.min(30_000, 1000 * Math.pow(2, crashTimestamps.length - 1));
+    console.warn(`⚠️  Worker ${worker.process.pid} died (${reason}) — respawning in ${delayMs}ms…`);
+    setTimeout(() => cluster.fork(), delayMs);
   });
 
   cluster.on('online', (worker) => {
     console.log(`✓ Worker ${worker.process.pid} online`);
   });
-
 } else {
-  // Each worker runs the full Express app
   require('./server.js');
   console.log(`  Worker ${process.pid} started`);
 }

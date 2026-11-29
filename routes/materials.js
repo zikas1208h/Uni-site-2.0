@@ -1,67 +1,138 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const multer = require('multer');
 const Material = require('../models/Material');
 const Course = require('../models/Course');
 const User = require('../models/User');
 const Notification = require('../models/Notification');
-const { auth, isAdmin, requireSuperAdmin, isSuperAdmin, getEffectiveCourseIds } = require('../middleware/auth');
+const { auth, isAdmin, isSuperAdmin, isAnyAdmin, getEffectiveCourseIds } = require('../middleware/auth');
 const { sendError } = require('../utils/errorResponse');
-const { uploadToCloudinary, deleteFromCloudinary, isCloudinaryConfigured } = require('../utils/cloudinary');
+const sc = require('../utils/serverCache');
+const notificationHub = require('../utils/notificationHub');
+const { uploadToCloudinary, deleteFromCloudinary, isCloudinaryConfigured, assertStorageAvailable } = require('../utils/cloudinary');
+
+const ALLOWED_EXT_RE = /\.(pdf|doc|docx|ppt|pptx|xls|xlsx|txt|csv|zip|mp4|webm|mov|avi|png|jpe?g|webp)$/i;
+const BLOCKED_EXT_RE = /\.(html?|svg|js|mjs|cjs|exe|bat|cmd|sh|ps1|php|dll)$/i;
+const ALLOWED_MIMES = new Set([
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/plain',
+  'text/csv',
+  'application/zip',
+  'application/x-zip-compressed',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-msvideo',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
 
 // Configure multer for memory storage (works on Vercel serverless)
-const storage = multer.memoryStorage();
-
 const upload = multer({
-  storage: storage,
-  limits: { fileSize: 50 * 1024 * 1024 } // 50MB limit
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const name = file.originalname || '';
+    if (BLOCKED_EXT_RE.test(name)) {
+      return cb(new Error('File type not permitted for security reasons'));
+    }
+    if (ALLOWED_MIMES.has(file.mimetype) || ALLOWED_EXT_RE.test(name)) {
+      return cb(null, true);
+    }
+    return cb(new Error('Unsupported material file type'));
+  },
 });
 
-// ── Helper ── uses req.user already populated by auth middleware ─────────────────
 const canAccessCourse = (req, courseId) => {
   if (isSuperAdmin(req.user)) return true;
   const ids = getEffectiveCourseIds(req.user).map(id => id.toString());
   return ids.includes((courseId?._id || courseId)?.toString());
 };
 
-// ── All materials (admin/staff) ─────────────────────────────────────────────────
+// ── All materials (admin/staff) ──────────────────────────────────────────────
 router.get('/all', auth, isAdmin, async (req, res) => {
   try {
+    const isPaginated = req.query.page !== undefined || req.query.paginated === '1';
     let query = {};
     if (!isSuperAdmin(req.user)) {
-      // Use req.user already populated by auth middleware — no extra DB call
       const ids = getEffectiveCourseIds(req.user);
-      if (ids.length === 0) return res.json([]);
+      if (ids.length === 0) {
+        return res.json(isPaginated ? { items: [], total: 0, page: 1, limit: 25, totalPages: 1 } : []);
+      }
       query.course = { $in: ids };
     }
+    if (req.query.courseId && req.query.courseId !== 'all' && mongoose.Types.ObjectId.isValid(req.query.courseId)) {
+      query.course = req.query.courseId;
+    }
+    if (req.query.type && req.query.type !== 'all') {
+      query.type = String(req.query.type).trim();
+    }
+    if (req.query.q && String(req.query.q).trim()) {
+      const esc = String(req.query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(esc, 'i');
+      query.$or = [{ title: rx }, { description: rx }, { fileName: rx }];
+    }
 
-    const materials = await Material.find(query)
-      .select('-fileData')
-      .populate('course', 'courseCode courseName')
-      .populate('uploadedBy', 'firstName lastName email')
-      .sort({ createdAt: -1 })
-      .lean();
+    if (!isPaginated) {
+      const materials = await Material.find(query)
+        .select('-fileData')
+        .populate('course', 'courseCode courseName')
+        .populate('uploadedBy', 'firstName lastName email')
+        .sort({ createdAt: -1 })
+        .lean();
+      return res.json(materials);
+    }
 
-    res.json(materials);
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+    const [items, total] = await Promise.all([
+      Material.find(query)
+        .select('-fileData')
+        .populate('course', 'courseCode courseName')
+        .populate('uploadedBy', 'firstName lastName email')
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Material.countDocuments(query),
+    ]);
+    return res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
   } catch (error) {
     return sendError(res, 500, 'Error fetching materials', error);
   }
 });
 
-// ── Materials for a course (enrolled students + staff) ─────────────────────────
+// ── Materials for a course (enrolled students + assigned staff) ─────────────
 router.get('/course/:courseId', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.userId);
-    const isEnrolled = user.enrolledCourses.map(id => id.toString()).includes(req.params.courseId);
-
-    if (!isEnrolled && !['admin', 'superadmin', 'doctor', 'assistant'].includes(user.role)) {
-      return res.status(403).json({ message: 'Not enrolled in this course' });
+    if (!mongoose.Types.ObjectId.isValid(req.params.courseId)) {
+      return res.status(400).json({ message: 'Invalid course ID' });
+    }
+    if (isAnyAdmin(req.user)) {
+      if (!canAccessCourse(req, req.params.courseId)) {
+        return res.status(403).json({ message: 'You do not have access to this course' });
+      }
+    } else {
+      const isEnrolled = (req.user.enrolledCourses || []).some(id => id.toString() === req.params.courseId);
+      const hasGrade = isEnrolled ? true : Boolean(await require('../models/Grade').exists({ student: req.userId, course: req.params.courseId }));
+      if (!hasGrade) {
+        return res.status(403).json({ message: 'Not enrolled in this course' });
+      }
     }
 
     const materials = await Material.find({ course: req.params.courseId })
       .select('-fileData')
       .populate('course', 'courseCode courseName')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     res.json(materials);
   } catch (error) {
@@ -69,18 +140,18 @@ router.get('/course/:courseId', auth, async (req, res) => {
   }
 });
 
-// ── My materials (student) ─────────────────────────────────────────────────────
+// ── My materials (student) ───────────────────────────────────────────────────
 router.get('/my-materials', auth, async (req, res) => {
   try {
-    const user = await User.findById(req.userId);
     const Grade = require('../models/Grade');
-    // Include courses from grades too (same fix as assignments)
     const grades = await Grade.find({ student: req.userId }, { course: 1 }).lean();
     const courseIds = new Set([
-      ...(user.enrolledCourses || []).map(id => id.toString()),
+      ...(req.user?.enrolledCourses || []).map(id => id.toString()),
       ...grades.map(g => g.course.toString()),
     ]);
+    if (!courseIds.size) return res.json([]);
     const materials = await Material.find({ course: { $in: Array.from(courseIds) } })
+      .select('-fileData')
       .populate('course', 'courseCode courseName')
       .sort({ createdAt: -1 })
       .lean();
@@ -90,18 +161,40 @@ router.get('/my-materials', auth, async (req, res) => {
   }
 });
 
-// ── Download material — redirect to Cloudinary or stream legacy base64 ──────
+// ── Download material — JSON resolve (?resolve=1), Cloudinary redirect, or legacy base64 ─
 router.get('/download/:id', auth, async (req, res) => {
   try {
     const material = await Material.findById(req.params.id)
-      .select('+fileData +fileMimeType +fileName +fileUrl cloudinaryPublicId');
+      .select('+fileData +fileMimeType +fileName +fileUrl cloudinaryPublicId course');
     if (!material) return res.status(404).json({ message: 'Material not found' });
 
-    // NEW: Cloudinary — just redirect, browser handles the download
+    const courseId = (material.course?._id || material.course)?.toString();
+    if (!isSuperAdmin(req.user)) {
+      const roles = ['admin', 'superadmin', 'doctor', 'assistant'];
+      if (roles.includes(req.user.role)) {
+        if (!canAccessCourse(req, courseId)) {
+          return res.status(403).json({ message: 'You do not have access to this course' });
+        }
+      } else {
+        const enrolled = (req.user.enrolledCourses || []).map(id => id.toString()).includes(courseId);
+        const graded = enrolled ? true : await require('../models/Grade').exists({ student: req.userId, course: courseId });
+        if (!enrolled && !graded) {
+          return res.status(403).json({ message: 'Not enrolled in this course' });
+        }
+      }
+    }
+
+    if (req.query.resolve === '1') {
+      if (material.fileUrl && material.fileUrl.startsWith('http')) {
+        return res.json({ url: material.fileUrl, fileName: material.fileName || 'download' });
+      }
+      if (!material.fileData) return res.status(404).json({ message: 'File data not found.' });
+      return res.json({ useBlob: true, fileName: material.fileName || 'download' });
+    }
+
     if (material.fileUrl && material.fileUrl.startsWith('http')) {
       return res.redirect(302, material.fileUrl);
     }
-    // LEGACY: base64 in MongoDB
     if (!material.fileData) return res.status(404).json({ message: 'File data not found.' });
     const buffer = Buffer.from(material.fileData, 'base64');
     res.setHeader('Content-Type', material.fileMimeType || 'application/octet-stream');
@@ -113,17 +206,26 @@ router.get('/download/:id', auth, async (req, res) => {
   }
 });
 
-// ── Material by ID ─────────────────────────────────────────────────────────────
+// ── Material by ID ───────────────────────────────────────────────────────────
 router.get('/:id', auth, async (req, res) => {
   try {
-    const material = await Material.findById(req.params.id).populate('course');
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid material ID' });
+    }
+    const material = await Material.findById(req.params.id).select('-fileData').populate('course', '-enrolledStudents').lean();
     if (!material) return res.status(404).json({ message: 'Material not found' });
 
-    const user = await User.findById(req.userId);
-    const isEnrolled = user.enrolledCourses.map(id => id.toString()).includes(material.course._id.toString());
-
-    if (!isEnrolled && !['admin', 'superadmin', 'doctor', 'assistant'].includes(user.role)) {
-      return res.status(403).json({ message: 'Not enrolled in this course' });
+    const courseId = (material.course?._id || material.course)?.toString();
+    if (isAnyAdmin(req.user)) {
+      if (!canAccessCourse(req, courseId)) {
+        return res.status(403).json({ message: 'You do not have access to this course' });
+      }
+    } else {
+      const isEnrolled = (req.user.enrolledCourses || []).some(id => id.toString() === courseId);
+      const hasGrade = isEnrolled ? true : Boolean(await require('../models/Grade').exists({ student: req.userId, course: courseId }));
+      if (!hasGrade) {
+        return res.status(403).json({ message: 'Not enrolled in this course' });
+      }
     }
 
     res.json(material);
@@ -132,14 +234,13 @@ router.get('/:id', auth, async (req, res) => {
   }
 });
 
-// ── Upload material (doctor/assistant/superadmin — only assigned courses) ────────
+// ── Upload material (doctor/assistant/superadmin — only assigned courses) ─────
 router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
-    const { course, title, description, type, uploadedBy } = req.body;
+    const { course, title, description, type } = req.body;
 
-    // Permission check
     if (!isSuperAdmin(req.user) && req.user.permissions?.canUploadMaterials === false) {
       return res.status(403).json({ message: 'You do not have permission to upload materials' });
     }
@@ -148,7 +249,6 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       return res.status(403).json({ message: 'You do not have access to this course' });
     }
 
-    // NEW: Upload to Cloudinary if configured, else fall back to base64 (dev only)
     let fileUrl = null, cloudinaryPublicId = null, fileData = null;
     if (isCloudinaryConfigured()) {
       const result = await uploadToCloudinary(req.file.buffer, {
@@ -159,27 +259,29 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       fileUrl = result.url;
       cloudinaryPublicId = result.publicId;
     } else {
-      // fallback for local dev without Cloudinary credentials
+      assertStorageAvailable();
       fileData = req.file.buffer.toString('base64');
     }
 
     const material = new Material({
-      course, title, description, type,
+      course,
+      title,
+      description,
+      type,
       fileName:           req.file.originalname,
       filePath:           fileUrl || `uploads/${Date.now()}-${req.file.originalname}`,
       fileUrl:            fileUrl,
       cloudinaryPublicId: cloudinaryPublicId,
       fileSize:           req.file.size,
-      fileData:           fileData,   // null when Cloudinary used
+      fileData:           fileData,
       fileMimeType:       req.file.mimetype,
-      uploadedBy:         uploadedBy || req.userId,
+      uploadedBy:         req.userId,
     });
     await material.save();
 
     // Fan-out notification to enrolled students
     try {
       const courseDoc = await Course.findById(course).select('courseCode courseName enrolledStudents').lean();
-      // Collect student IDs from enrolledCourses, Grade records, and Course.enrolledStudents
       const Grade = require('../models/Grade');
       const [enrolledUsers, grades] = await Promise.all([
         User.find({ role: 'student', enrolledCourses: course }, { _id: 1 }).lean(),
@@ -191,16 +293,16 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       (courseDoc?.enrolledStudents || []).forEach(id => idSet.add(id.toString()));
 
       if (idSet.size && courseDoc) {
-        const typeLbl = type === 'assignment' ? 'ًں“‌ Assignment' : type === 'video' ? 'ًںژ¥ Video' : 'ًں“„ Material';
+        const typeLbl = type === 'assignment' ? '📝 Assignment' : type === 'video' ? '🎥 Video' : '📄 Material';
         const docs = Array.from(idSet).map(id => ({
           recipient: id,
           type: 'material',
           title: `${typeLbl} uploaded: ${title}`,
-          message: `New ${type} material was uploaded for ${courseDoc.courseCode} â€” ${courseDoc.courseName}.`,
+          message: `New ${type} material was uploaded for ${courseDoc.courseCode} — ${courseDoc.courseName}.`,
           course: course,
           material: material._id,
         }));
-        await Notification.insertMany(docs, { ordered: false });
+        await notificationHub.createAndBroadcastNotifications(docs);
       }
     } catch (ne) { console.error('Material notification error:', ne.message); }
 
@@ -211,7 +313,7 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
   }
 });
 
-// ── Update material ───────────────────────────────────────────────────────────
+// ── Update material (whitelisted metadata fields only) ──────────────────────
 router.put('/:id', auth, isAdmin, async (req, res) => {
   try {
     const material = await Material.findById(req.params.id);
@@ -219,7 +321,13 @@ router.put('/:id', auth, isAdmin, async (req, res) => {
     if (!canAccessCourse(req, material.course)) {
       return res.status(403).json({ message: 'You do not have access to this course' });
     }
-    const updated = await Material.findByIdAndUpdate(req.params.id, req.body, { new: true });
+
+    const updates = {};
+    if (req.body.title !== undefined) updates.title = req.body.title;
+    if (req.body.description !== undefined) updates.description = req.body.description;
+    if (req.body.type !== undefined) updates.type = req.body.type;
+
+    const updated = await Material.findByIdAndUpdate(req.params.id, updates, { new: true }).select('-fileData');
     res.json(updated);
   } catch (error) {
     return sendError(res, 500, 'Error updating material', error);
@@ -236,7 +344,6 @@ router.delete('/:id', auth, isAdmin, async (req, res) => {
     }
 
     await Material.findByIdAndDelete(req.params.id);
-    // Clean up Cloudinary asset
     if (material.cloudinaryPublicId) {
       await deleteFromCloudinary(material.cloudinaryPublicId, material.fileMimeType);
     }

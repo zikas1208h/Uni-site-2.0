@@ -1,23 +1,24 @@
 const express = require('express');
+const path = require('path');
 const router = express.Router();
 const multer = require('multer');
 const archiver = require('archiver');
 const Submission = require('../models/Submission');
 const Assignment = require('../models/Assignment');
-const User = require('../models/User');
-const { auth, isAdmin, isSuperAdmin } = require('../middleware/auth');
+const Grade = require('../models/Grade');
+const { auth, isAdmin, isSuperAdmin, isAnyAdmin } = require('../middleware/auth');
 const { sendError } = require('../utils/errorResponse');
-const { uploadToCloudinary, deleteFromCloudinary, isCloudinaryConfigured } = require('../utils/cloudinary');
+const sc = require('../utils/serverCache');
+const { uploadToCloudinary, isCloudinaryConfigured, assertStorageAvailable } = require('../utils/cloudinary');
+const { isAllowedSubmissionFile, isTrustedCloudinaryUrl } = require('../utils/fileValidation');
+const notificationHub = require('../utils/notificationHub');
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB
+  limits: { fileSize: 20 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowed = ['application/pdf', 'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/zip', 'application/x-zip-compressed'];
-    if (allowed.includes(file.mimetype)) cb(null, true);
-    else cb(new Error('Only PDF, DOC, DOCX, ZIP files are allowed'));
+    if (isAllowedSubmissionFile(file.originalname, file.mimetype)) cb(null, true);
+    else cb(new Error('Only safe PDF, DOC, DOCX, or ZIP files are allowed'));
   },
 });
 
@@ -28,9 +29,12 @@ const canAccessCourse = (user, courseId) => {
   return assigned.includes(courseId?.toString());
 };
 
-// â”€â”€ POST /submissions  â€” student submits a file â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── POST /submissions — student submits a file ───────────────────────────────
 router.post('/', auth, upload.single('file'), async (req, res) => {
   try {
+    if (req.user.role !== 'student') {
+      return res.status(403).json({ message: 'Only students can submit assignment files' });
+    }
     if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
     const { assignmentId } = req.body;
@@ -39,26 +43,34 @@ router.post('/', auth, upload.single('file'), async (req, res) => {
     const assignment = await Assignment.findById(assignmentId).lean();
     if (!assignment) return res.status(404).json({ message: 'Assignment not found' });
 
+    const courseIdStr = assignment.course?.toString();
+    const isEnrolled = (req.user.enrolledCourses || []).some((id) => id.toString() === courseIdStr);
+    const hasGrade = isEnrolled || Boolean(await Grade.exists({ student: req.userId, course: assignment.course }));
+    if (!hasGrade) {
+      return res.status(403).json({ message: 'You are not enrolled in this course' });
+    }
+
     if (assignment.submissionType !== 'upload') {
       return res.status(400).json({ message: 'This assignment does not accept file uploads' });
     }
 
-    // Check deadline
     if (new Date() > new Date(assignment.deadline)) {
       return res.status(400).json({ message: 'The submission deadline has passed' });
     }
 
-    // Upload file — Cloudinary if configured, legacy base64 fallback
+    const safeOriginalName = path.basename(req.file.originalname || 'submission.pdf').replace(/[\r\n]/g, '_');
+
     let fileData = null, fileUrl = null, cloudinaryPublicId = null;
     if (isCloudinaryConfigured()) {
       const result = await uploadToCloudinary(req.file.buffer, {
         folder: 'submissions',
-        filename: req.file.originalname,
+        filename: safeOriginalName,
         mimetype: req.file.mimetype,
       });
       fileUrl = result.url;
       cloudinaryPublicId = result.publicId;
     } else {
+      assertStorageAvailable();
       fileData = req.file.buffer.toString('base64');
     }
 
@@ -68,7 +80,7 @@ router.post('/', auth, upload.single('file'), async (req, res) => {
         assignment: assignmentId,
         student: req.userId,
         course: assignment.course,
-        fileName:           req.file.originalname,
+        fileName:           safeOriginalName,
         fileSize:           req.file.size,
         fileData:           fileData,
         fileUrl:            fileUrl,
@@ -80,18 +92,17 @@ router.post('/', auth, upload.single('file'), async (req, res) => {
       { upsert: true, new: true }
     );
 
-    // Return without fileData
     const { fileData: _, ...safe } = submission.toObject();
     res.status(201).json(safe);
   } catch (e) {
     if (e.code === 11000) {
-      return res.status(409).json({ message: 'You already submitted â€” resubmit to replace' });
+      return res.status(409).json({ message: 'You already submitted — resubmit to replace' });
     }
     return sendError(res, 500, 'Error submitting', e);
   }
 });
 
-// â”€â”€ GET /submissions/my/:assignmentId  â€” student: check own submission â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /submissions/my/:assignmentId ────────────────────────────────────────
 router.get('/my/:assignmentId', auth, async (req, res) => {
   try {
     const sub = await Submission.findOne({
@@ -105,7 +116,7 @@ router.get('/my/:assignmentId', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ GET /submissions/assignment/:assignmentId  â€” staff: list all submissions â”€â”€
+// ── GET /submissions/assignment/:assignmentId ────────────────────────────────
 router.get('/assignment/:assignmentId', auth, isAdmin, async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.assignmentId).lean();
@@ -127,7 +138,7 @@ router.get('/assignment/:assignmentId', auth, isAdmin, async (req, res) => {
   }
 });
 
-// â”€â”€ GET /submissions/download/:id  â€” download a submission file â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /submissions/download/:id ────────────────────────────────────────────
 router.get('/download/:id', auth, async (req, res) => {
   try {
     const sub = await Submission.findById(req.params.id);
@@ -135,17 +146,26 @@ router.get('/download/:id', auth, async (req, res) => {
 
     const isOwner = sub.student.toString() === req.userId.toString();
     if (!isOwner) {
+      if (!isAnyAdmin(req.user)) {
+        return res.status(403).json({ message: 'Access denied' });
+      }
       const assignment = await Assignment.findById(sub.assignment).lean();
       if (!canAccessCourse(req.user, assignment?.course)) {
         return res.status(403).json({ message: 'Access denied' });
       }
     }
 
-    // NEW: Cloudinary — just redirect
+    if (req.query.resolve === '1') {
+      if (sub.fileUrl && sub.fileUrl.startsWith('http')) {
+        return res.json({ url: sub.fileUrl, fileName: sub.fileName || 'submission' });
+      }
+      if (!sub.fileData) return res.status(404).json({ message: 'File not found' });
+      return res.json({ useBlob: true, fileName: sub.fileName || 'submission' });
+    }
+
     if (sub.fileUrl && sub.fileUrl.startsWith('http')) {
       return res.redirect(302, sub.fileUrl);
     }
-    // LEGACY: base64 in MongoDB
     if (!sub.fileData) return res.status(404).json({ message: 'File not found' });
     const buffer = Buffer.from(sub.fileData, 'base64');
     res.setHeader('Content-Type', sub.fileMimeType || 'application/pdf');
@@ -157,9 +177,12 @@ router.get('/download/:id', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ PATCH /submissions/:id/feedback  â€” staff: add feedback/marks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── PATCH /submissions/:id/feedback ──────────────────────────────────────────
 router.patch('/:id/feedback', auth, isAdmin, async (req, res) => {
   try {
+    if (req.user.permissions?.canManageGrades === false) {
+      return res.status(403).json({ message: 'No permission to grade submissions' });
+    }
     const { feedback, marks } = req.body;
     const sub = await Submission.findById(req.params.id);
     if (!sub) return res.status(404).json({ message: 'Submission not found' });
@@ -169,20 +192,69 @@ router.patch('/:id/feedback', auth, isAdmin, async (req, res) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    if (feedback !== undefined) sub.feedback = feedback;
-    if (marks !== undefined) sub.marks = marks;
-    sub.status = marks != null ? 'graded' : 'reviewed';
+    let numMarks = null;
+    if (marks !== undefined && marks !== null && marks !== '') {
+      numMarks = Number(marks);
+      const maxMarks = assignment?.totalMarks ?? 100;
+      if (!Number.isFinite(numMarks) || numMarks < 0 || numMarks > maxMarks) {
+        return res.status(400).json({ message: `Marks must be between 0 and ${maxMarks}` });
+      }
+      sub.marks = numMarks;
+    } else if (marks === null) {
+      sub.marks = null;
+    }
+
+    if (feedback !== undefined) sub.feedback = String(feedback);
+    sub.status = sub.marks != null ? 'graded' : 'reviewed';
     await sub.save();
 
+    // Sync marks into Grade.classwork if present (non-fatal)
+    if (numMarks != null) {
+      try {
+        const gradeDoc = await Grade.findOne({ student: sub.student, 'classwork.assignmentId': sub.assignment });
+        if (gradeDoc) {
+          const entry = gradeDoc.classwork.find(e => e.assignmentId?.toString() === sub.assignment.toString());
+          if (entry) {
+            entry.score = numMarks;
+            entry.isGraded = true;
+            entry.gradedAt = new Date();
+            entry.gradedBy = req.userId;
+            gradeDoc.markModified('classwork');
+            await gradeDoc.save();
+          }
+        }
+        sc.del(`gpa:${sub.student.toString()}`);
+        sc.del(`dashboard:student:${sub.student.toString()}`);
+        sc.del('stats:my-courses:');
+      } catch (syncErr) {
+        console.warn('Submission grade sync warning:', syncErr.message);
+      }
+    }
+
     const { fileData: _, ...safe } = sub.toObject();
+    if (sub.marks != null || feedback) {
+      try {
+        await notificationHub.createAndBroadcastOne({
+          recipient: sub.student,
+          type: 'grade',
+          title: `Submission Graded: ${assignment?.title || 'Assignment'}`,
+          message: sub.marks != null
+            ? `You received ${sub.marks}${assignment?.totalMarks ? ` / ${assignment.totalMarks}` : ''}${feedback ? ` — ${String(feedback).slice(0, 120)}` : ''}.`
+            : `Feedback posted: ${String(feedback).slice(0, 160)}`,
+          course: assignment?.course || sub.course || null,
+          assignment: sub.assignment || null,
+        });
+      } catch (notifErr) {
+        console.warn('Submission notification warning:', notifErr.message);
+      }
+    }
     res.json(safe);
   } catch (e) {
     return sendError(res, 500, 'Error saving feedback', e);
   }
 });
 
-// ── GET /submissions/assignment/:assignmentId/download-all ──────────────────
-// Staff: download all submissions for a past-deadline assignment as a ZIP
+// ── GET /submissions/assignment/:assignmentId/download-all ───────────────────
 router.get('/assignment/:assignmentId/download-all', auth, isAdmin, async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.assignmentId)
@@ -193,7 +265,6 @@ router.get('/assignment/:assignmentId/download-all', auth, isAdmin, async (req, 
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    // Only allow after deadline
     if (new Date() < new Date(assignment.deadline)) {
       return res.status(400).json({ message: 'Deadline has not passed yet. Download available after deadline.' });
     }
@@ -224,14 +295,11 @@ router.get('/assignment/:assignmentId/download-all', auth, isAdmin, async (req, 
       const safeSName = sName.replace(/[^a-zA-Z0-9_\-]/g, '_');
       const ext = sub.fileName ? sub.fileName.split('.').pop() : 'bin';
 
-      // NEW: Cloudinary — fetch file buffer from URL
-      if (sub.fileUrl && sub.fileUrl.startsWith('http')) {
+      if (isTrustedCloudinaryUrl(sub.fileUrl)) {
         try {
           const https = require('https');
-          const http = require('http');
-          const fetcher = sub.fileUrl.startsWith('https') ? https : http;
           const buf = await new Promise((resolve, reject) => {
-            fetcher.get(sub.fileUrl, (r) => {
+            https.get(sub.fileUrl, (r) => {
               const chunks = [];
               r.on('data', c => chunks.push(c));
               r.on('end', () => resolve(Buffer.concat(chunks)));
@@ -242,7 +310,6 @@ router.get('/assignment/:assignmentId/download-all', auth, isAdmin, async (req, 
         } catch { /* skip this submission if fetch fails */ }
         continue;
       }
-      // LEGACY: base64
       if (!sub.fileData) continue;
       const buf = Buffer.from(sub.fileData, 'base64');
       archive.append(buf, { name: `${safeSName}.${ext}` });
@@ -254,8 +321,7 @@ router.get('/assignment/:assignmentId/download-all', auth, isAdmin, async (req, 
   }
 });
 
-// ── PATCH /submissions/assignment/:assignmentId/grade-all ───────────────────
-// Staff: mark all submissions for an assignment as 'reviewed' (batch status update)
+// ── PATCH /submissions/assignment/:assignmentId/grade-all ────────────────────
 router.patch('/assignment/:assignmentId/grade-all', auth, isAdmin, async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.assignmentId).lean();
@@ -281,4 +347,3 @@ router.patch('/assignment/:assignmentId/grade-all', auth, isAdmin, async (req, r
 });
 
 module.exports = router;
-

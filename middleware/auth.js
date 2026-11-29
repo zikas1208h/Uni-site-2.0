@@ -1,16 +1,20 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const sc = require('../utils/serverCache');
+const { getAccessSecret } = require('../utils/tokenCookies');
 
 const ADMIN_ROLES = ['admin', 'superadmin', 'doctor', 'assistant'];
+
+const invalidateUserAuthCache = (userId) => {
+  sc.del(userId ? `auth:user:${userId.toString()}` : 'auth:user:');
+};
 
 const isSuperAdmin = (user) => user.role === 'superadmin' || user.role === 'admin';
 const isDoctor     = (user) => user.role === 'doctor';
 const isAssistant  = (user) => user.role === 'assistant';
 const isAnyAdmin   = (user) => ADMIN_ROLES.includes(user.role);
 
-// â”€â”€ Extract effective course ObjectIds from already-populated req.user â”€â”€â”€â”€â”€â”€â”€â”€
-// The auth middleware populates assignedCourses, extraCourses, and linkedDoctors
-// with their assignedCourses â€” so we can derive effective IDs without a DB call.
+// Extract effective course ObjectIds from already-populated req.user
 const getEffectiveCourseIds = (user) => {
   const { Types } = require('mongoose');
   const map = new Map();
@@ -34,29 +38,57 @@ const getEffectiveCourseIds = (user) => {
   return Array.from(map.values());
 };
 
-// Core auth
+// Core auth — Authorization Bearer header only (never accept tokens via query string)
 const auth = async (req, res, next) => {
   try {
-    const token = req.header('Authorization')?.replace('Bearer ', '') || req.query.token;
+    const authHeader = req.header('Authorization');
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
     if (!token) return res.status(401).json({ message: 'Authentication required' });
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.userId).populate('assignedCourses', '_id courseCode courseName status credits year semester')
-      .populate('extraCourses',    '_id courseCode courseName status credits year semester')
-      .populate({ path: 'linkedDoctors', select: 'firstName lastName assignedCourses',
-        populate: { path: 'assignedCourses', select: '_id courseCode courseName status credits year semester' } });
+    const decoded = jwt.verify(token, getAccessSecret());
+    if ((decoded.type && decoded.type !== 'access') || decoded.otpVerified === true || !decoded.userId) {
+      return res.status(401).json({ message: 'Invalid token type' });
+    }
+    const cacheKey = `auth:user:${decoded.userId}`;
+    let user = sc._cache.get(cacheKey);
 
-    if (!user) return res.status(401).json({ message: 'User not found' });
+    if (user === undefined) {
+      user = await User.findById(decoded.userId).select('-password').lean();
+      if (!user) return res.status(401).json({ message: 'User not found' });
 
-    // For assistants: compute effective courses from linkedDoctors + extraCourses
-    if (user.role === 'assistant') {
-      const doctorCourseMap = new Map();
-      (user.linkedDoctors || []).forEach(doc => {
-        (doc.assignedCourses || []).forEach(c => doctorCourseMap.set(c._id.toString(), c));
-      });
-      // Always merge extraCourses, even if no linked doctors
-      (user.extraCourses || []).forEach(c => doctorCourseMap.set(c._id.toString(), c));
-      user.assignedCourses = Array.from(doctorCourseMap.values());
+      // Only populate course/doctor relations for staff roles
+      if (ADMIN_ROLES.includes(user.role)) {
+        user = await User.findById(decoded.userId)
+          .select('-password')
+          .populate('assignedCourses', '_id courseCode courseName status credits year semester')
+          .populate('extraCourses',    '_id courseCode courseName status credits year semester')
+          .populate({
+            path: 'linkedDoctors',
+            select: 'firstName lastName assignedCourses',
+            populate: { path: 'assignedCourses', select: '_id courseCode courseName status credits year semester' },
+          })
+          .lean();
+
+        if (!user) return res.status(401).json({ message: 'User not found' });
+
+        if (user.role === 'assistant') {
+          const doctorCourseMap = new Map();
+          (user.linkedDoctors || []).forEach(doc => {
+            (doc.assignedCourses || []).forEach(c => doctorCourseMap.set(c._id.toString(), c));
+          });
+          (user.extraCourses || []).forEach(c => doctorCourseMap.set(c._id.toString(), c));
+          user.assignedCourses = Array.from(doctorCourseMap.values());
+        }
+      }
+
+      sc.set(cacheKey, user, sc.TTL.AUTH_USER);
+    }
+
+    // Immediate JWT revocation on password change / reset
+    const currentTv = user.tokenVersion || 0;
+    const tokenTv = decoded.tv || 0;
+    if (tokenTv !== currentTv) {
+      return res.status(401).json({ message: 'Session expired. Please log in again.' });
     }
 
     req.user = user;
@@ -123,4 +155,5 @@ module.exports = {
   isAssistant,
   isAnyAdmin,
   getEffectiveCourseIds,
+  invalidateUserAuthCache,
 };

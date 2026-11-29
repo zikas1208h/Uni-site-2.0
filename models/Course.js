@@ -68,8 +68,7 @@ const courseSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Indexes for performance
-courseSchema.index({ courseCode: 1 });
+// Indexes for performance (courseCode already has a unique index)
 courseSchema.index({ semester: 1, year: -1 });
 courseSchema.index({ instructor: 1 });
 courseSchema.index({ credits: 1 });

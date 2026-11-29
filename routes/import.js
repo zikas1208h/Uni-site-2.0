@@ -6,27 +6,53 @@ const bcrypt   = require('bcryptjs');
 const User               = require('../models/User');
 const Course             = require('../models/Course');
 const Notification       = require('../models/Notification');
-const { auth, isAdmin } = require('../middleware/auth');
+const { auth, requireSuperAdmin } = require('../middleware/auth');
+const { sendError } = require('../utils/errorResponse');
+const { logAudit } = require('../utils/auditLogger');
+const sc = require('../utils/serverCache');
+const notificationHub = require('../utils/notificationHub');
 
-// pdf-parse is required DYNAMICALLY inside handlers only.
 const parsePDF = async (buffer) => {
   const pdfParse = require('pdf-parse/lib/pdf-parse.js');
   return pdfParse(buffer);
 };
 
-// xlsx parser — converts spreadsheet rows to plain text + structured rows
-const parseExcel = (buffer) => {
-  const XLSX = require('xlsx');
-  const wb   = XLSX.read(buffer, { type: 'buffer' });
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows  = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
-  // Build plain text (tab-separated) for type detection
-  const text  = rows.map(r => r.join('\t')).join('\n');
-  // Structured rows (trimmed, non-empty cells)
+const ExcelJS = require('exceljs');
+
+const cellToText = (val) => {
+  if (val === null || val === undefined) return '';
+  if (val instanceof Date) return val.toISOString().split('T')[0];
+  if (typeof val === 'object') {
+    if (Array.isArray(val.richText)) return val.richText.map((r) => r.text || '').join('');
+    if (val.result !== undefined) return cellToText(val.result);
+    if (val.text !== undefined) return String(val.text);
+    if (val.hyperlink !== undefined) return String(val.text || val.hyperlink);
+    return '';
+  }
+  return String(val);
+};
+
+const parseExcel = async (buffer) => {
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(buffer);
+  const sheet = wb.worksheets[0];
+  if (!sheet) return { text: '', rows: [], sheetName: '', totalRows: 0 };
+
+  const rows = [];
+  sheet.eachRow({ includeEmpty: false }, (row) => {
+    const vals = row.values;
+    const cells = [];
+    for (let i = 1; i < vals.length; i++) {
+      cells.push(cellToText(vals[i]));
+    }
+    rows.push(cells);
+  });
+
+  const text = rows.map((r) => r.join('\t')).join('\n');
   const structured = rows
-    .map(r => r.map(c => String(c).trim()).filter(Boolean))
-    .filter(r => r.length > 0);
-  return { text, rows: structured, sheetName: wb.SheetNames[0], totalRows: rows.length };
+    .map((r) => r.map((c) => String(c).trim()).filter(Boolean))
+    .filter((r) => r.length > 0);
+  return { text, rows: structured, sheetName: sheet.name, totalRows: rows.length };
 };
 
 const upload = multer({
@@ -46,11 +72,8 @@ const upload = multer({
   },
 });
 
-// â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// ── helpers ──────────────────────────────────────────────────────────────────
 const norm = (s) => (s || '').toString().trim().toLowerCase();
 
-// Smart type detection — works on Arabic and English headers + data patterns
 const detectType = (text) => {
   const t = norm(text);
   if (/إعلان|منشور|circular|announcement|notice|memo|بلاغ/i.test(t))                              return 'announcement';
@@ -60,7 +83,6 @@ const detectType = (text) => {
   if (/طالب جديد|new.?student|admission|student.?list|student.?id|رقم الطالب|كشف الطلاب/i.test(t)) return 'students';
   if (/تغيير تخصص|major.?change|department.?transfer|نقل/i.test(t))                               return 'major_change';
   if (/مادة|مقرر|course|subject|curriculum|syllabus|credit.?hour|ساعات/i.test(t))                return 'courses';
-  // Fallback: scan data patterns when no keywords match
   const hasStudentIds = (t.match(/\b\d{8,12}\b/g) || []).length >= 3;
   const hasCourseCode = /\b[a-z]{2,4}\d{3,4}\b/i.test(t);
   const hasGPAs       = (t.match(/\b[0-4]\.\d{1,2}\b/g) || []).length >= 2;
@@ -70,7 +92,6 @@ const detectType = (text) => {
   return 'unknown';
 };
 
-// Flexible column aliases — Arabic + English + common variations
 const COLUMN_ALIASES = {
   studentId:  ['student id','student_id','id','رقم الطالب','رقم','الرقم','code','student no','no','serial','رقم القيد','كود الطالب'],
   firstName:  ['first name','firstname','first','الاسم الأول','اسم','given name'],
@@ -84,6 +105,7 @@ const COLUMN_ALIASES = {
   courseCode: ['course code','code','كود المادة','رمز المادة','course id','subject code','رمز'],
   courseName: ['course name','subject','اسم المادة','المادة','المقرر','subject name'],
   credits:    ['credits','credit hours','hours','ساعات','الساعات','credit','units'],
+  instructor: ['instructor','doctor','lecturer','professor','دكتور','المدرس','المحاضر'],
 };
 
 const findColIndex = (headers, field) => {
@@ -112,7 +134,6 @@ const getCell = (row, map, field) => {
   return String(row[map[field]] || '').trim();
 };
 
-// Find the header row (first row with 2+ recognized column names, within first 10 rows)
 const findHeaderRow = (rows) => {
   for (let i = 0; i < Math.min(rows.length, 10); i++) {
     const row = rows[i];
@@ -128,7 +149,6 @@ const findHeaderRow = (rows) => {
   return 0;
 };
 
-// Extract student ID from any cell in a row
 const extractStudentId = (row) => {
   for (const cell of row) {
     const s = String(cell).trim();
@@ -139,7 +159,6 @@ const extractStudentId = (row) => {
   return null;
 };
 
-// Extract GPA value (0.00–4.00) from any cell in a row
 const extractGPA = (row) => {
   for (const cell of row) {
     const s = String(cell).trim();
@@ -149,31 +168,48 @@ const extractGPA = (row) => {
   return null;
 };
 
-// Normalize major names to standard codes
 const MAJOR_MAP = {
-  'cs':'CS','computer science':'CS','علوم الحاسب':'CS','علوم حاسب':'CS',
-  'ce':'CE','computer engineering':'CE','هندسة الحاسب':'CE',
-  'is':'IS','information systems':'IS','نظم المعلومات':'IS',
-  'it':'IT','information technology':'IT','تقنية المعلومات':'IT',
-  'se':'SE','software engineering':'SE','هندسة البرمجيات':'SE',
-  'ee':'EE','electrical':'EE','الهندسة الكهربائية':'EE',
-  'mis':'MIS','management':'MIS',
+  'data science': 'Data Science',
+  'ds': 'Data Science',
+  'علم البيانات': 'Data Science',
+  'multimedia': 'Multimedia',
+  'mm': 'Multimedia',
+  'الوسائط المتعددة': 'Multimedia',
+  'robotics & ai': 'Robotics & AI',
+  'robotics and ai': 'Robotics & AI',
+  'robotics': 'Robotics & AI',
+  'ai': 'Robotics & AI',
+  'الذكاء الاصطناعي': 'Robotics & AI',
+  'cs': 'CS', 'computer science': 'CS', 'علوم الحاسب': 'CS', 'علوم حاسب': 'CS',
+  'ce': 'CE', 'computer engineering': 'CE', 'هندسة الحاسب': 'CE',
+  'is': 'IS', 'information systems': 'IS', 'نظم المعلومات': 'IS',
+  'it': 'IT', 'information technology': 'IT', 'تقنية المعلومات': 'IT',
+  'se': 'SE', 'software engineering': 'SE', 'هندسة البرمجيات': 'SE',
+  'ee': 'EE', 'electrical': 'EE', 'الهندسة الكهربائية': 'EE',
+  'mis': 'MIS', 'management': 'MIS',
+  'shared': 'Shared', 'مشترك': 'Shared',
 };
+
 const inferMajor = (text) => {
   if (!text) return 'CS';
   const t = norm(text);
   for (const [k, v] of Object.entries(MAJOR_MAP)) {
-    if (t.includes(k)) return v;
+    if (t === k || t.includes(k)) return v;
   }
   const upper = text.toUpperCase().trim();
   if (/^(CS|CE|IS|IT|SE|EE|MIS|ECE)$/.test(upper)) return upper;
   return text.trim() || 'CS';
 };
 
+const normalizeSemester = (raw) => {
+  const s = norm(raw);
+  if (s.includes('spring') || s === '2' || s === '4' || s === '6' || s === '8' || s.includes('ربيع')) return 'Spring';
+  if (s.includes('summer') || s.includes('صيف')) return 'Summer';
+  return 'Fall';
+};
 
-
-// â”€â”€ Main route â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
+// ── Main route (superadmin only) ─────────────────────────────────────────────
+router.post('/', auth, requireSuperAdmin, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
@@ -185,14 +221,13 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
 
     if (isExcel) {
       try {
-        const parsed = parseExcel(req.file.buffer);
+        const parsed = await parseExcel(req.file.buffer);
         fileText = parsed.text;
         rows     = parsed.rows;
       } catch (e) {
         return res.status(422).json({ message: 'Could not parse Excel file. Make sure it is a valid .xlsx or .xls file.' });
       }
     } else {
-      // PDF
       try {
         const parsed = await parsePDF(req.file.buffer);
         fileText = parsed.text || '';
@@ -213,15 +248,12 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
     const detectedType = overrideType || detectType(fileText);
     const lines = fileText.split('\n').map(l => l.trim()).filter(Boolean);
 
-    let result = { type: detectedType, processed: 0, skipped: 0, errors: [], details: [] };
+    const result = { type: detectedType, processed: 0, skipped: 0, errors: [], details: [] };
 
-    // â”€â”€ ANNOUNCEMENT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     if (detectedType === 'announcement') {
-      // Extract title (first non-empty line) and body
       const title = lines[0] || 'Announcement';
       const body  = lines.slice(1).join('\n').slice(0, 1000) || fileText.slice(0, 1000);
 
-      // Fan-out to all students (or targeted students if found)
       const students = await User.find({ role: 'student' }, { _id: 1 }).lean();
       const notifs = students.map(s => ({
         recipient: s._id,
@@ -230,38 +262,30 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
         message: body,
         isRead: false,
       }));
-      if (notifs.length > 0) await Notification.insertMany(notifs);
+      if (notifs.length > 0) {
+        await notificationHub.createAndBroadcastNotifications(notifs);
+      }
 
       result.processed = students.length;
       result.details.push({ action: 'Announcement sent', title, recipients: students.length });
-    }
-
-    // â”€â”€ ASSIGNMENT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    else if (detectedType === 'assignment') {
-      // Try to find course code mentioned in the text
+    } else if (detectedType === 'assignment') {
       const codeMatch = fileText.match(/\b([A-Z]{2,4}\d{3,4}[A-Z]?)\b/);
       const courseCode = codeMatch ? codeMatch[1] : null;
-
-      // Deadline
       const deadlineMatch = fileText.match(/\b(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/);
       const deadline = deadlineMatch ? new Date(deadlineMatch[1]) : new Date(Date.now() + 7 * 86400000);
-
       const title = lines[0] || 'Assignment';
       const description = lines.slice(1, 6).join(' ');
 
       result.processed = 1;
       result.details.push({
-        action: 'Assignment data extracted â€” save via Assignments page',
+        action: 'Assignment data extracted — save via Assignments page',
         title,
         description,
         courseCode,
         deadline: deadline.toISOString().slice(0, 10),
         note: 'Use the extracted data to create the assignment in the Assignments tab.',
       });
-    }
-
-    // â”€â”€ GPA REPORT â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    else if (detectedType === 'gpa_report') {
+    } else if (detectedType === 'gpa_report') {
       const headerRowIdx = findHeaderRow(rows);
       const colMap       = buildColMap(rows[headerRowIdx] || []);
       const dataRows     = rows.slice(headerRowIdx + 1);
@@ -269,14 +293,14 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
 
       for (const row of dataRows) {
         if (row.length < 2) continue;
-        const studentId = (getCell(row, colMap, 'studentId') || extractStudentId(row) || '').replace(/\D/g,'');
+        const studentId = (getCell(row, colMap, 'studentId') || extractStudentId(row) || '').replace(/\D/g, '');
         const gpa       = getCell(row, colMap, 'gpa') || extractGPA(row);
         if (!studentId || !gpa) continue;
 
         const student = await User.findOne({ studentId, role: 'student' }).lean();
         if (!student) { result.skipped++; result.errors.push(`Student ${studentId} not found`); continue; }
 
-        await Notification.create({
+        await notificationHub.createAndBroadcastOne({
           recipient: student._id, type: 'grade',
           title: 'GPA Update',
           message: `Your updated CGPA from the imported report: ${gpa}`,
@@ -286,22 +310,17 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
         result.processed++;
       }
       result.details = updated;
-    }
-
-    // â”€â”€ EXAM SCHEDULE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    else if (detectedType === 'exam') {
-      // Parse rows: courseCode  date  time  room
+    } else if (detectedType === 'exam') {
       const examRows = [];
       for (const row of rows) {
         if (row.length < 2) continue;
         const codeCell = row.find(c => /^[A-Z]{2,4}\d{3,4}[A-Z]?$/.test(c));
         const dateCell = row.find(c => /\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}/.test(c));
         if (!codeCell) continue;
-        examRows.push({ courseCode: codeCell, date: dateCell || 'â€”', row: row.join(' | ') });
+        examRows.push({ courseCode: codeCell, date: dateCell || '—', row: row.join(' | ') });
       }
 
       if (examRows.length > 0) {
-        // Fan-out notifications to enrolled students for each course
         let notifCount = 0;
         for (const exam of examRows) {
           const course = await Course.findOne({ courseCode: exam.courseCode }).lean();
@@ -313,7 +332,9 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
             message: `Your exam for ${exam.courseCode} is scheduled on ${exam.date}. Details: ${exam.row}`,
             isRead: false,
           }));
-          if (notifs.length > 0) await Notification.insertMany(notifs);
+          if (notifs.length > 0) {
+        await notificationHub.createAndBroadcastNotifications(notifs);
+      }
           notifCount += notifs.length;
           result.processed++;
         }
@@ -322,31 +343,25 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       } else {
         result.details.push({ note: 'No course codes found. Check PDF format.' });
       }
-    }
-
-    // â”€â”€ NEW STUDENTS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    else if (detectedType === 'students') {
-      // Find header row and build column map
+    } else if (detectedType === 'students') {
       const headerRowIdx = findHeaderRow(rows);
       const headerRow    = rows[headerRowIdx] || [];
       const colMap       = buildColMap(headerRow);
       const dataRows     = rows.slice(headerRowIdx + 1);
+      const defaultHashedPwd = await bcrypt.hash('student123', 10);
 
       for (const row of dataRows) {
         if (row.length < 2) continue;
 
-        // Try column map first, then fall back to pattern scanning
         let studentId = getCell(row, colMap, 'studentId') || extractStudentId(row);
         if (!studentId) { result.skipped++; continue; }
 
-        // Clean studentId — digits only
         studentId = studentId.replace(/\D/g, '');
         if (studentId.length < 6) { result.skipped++; continue; }
 
         const exists = await User.findOne({ studentId }).lean();
         if (exists) { result.skipped++; continue; }
 
-        // Name: try fullName column, then firstName+lastName, then non-digit cells
         let firstName = '', lastName = '';
         const fullName = getCell(row, colMap, 'fullName');
         if (fullName) {
@@ -357,22 +372,29 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
           firstName = getCell(row, colMap, 'firstName');
           lastName  = getCell(row, colMap, 'lastName');
           if (!firstName) {
-            // Fallback: non-digit, non-email cells
             const nameCells = row.filter(c => !/^\d/.test(c) && !/@/.test(c) && c.length > 1 && !/^[A-Z]{2,4}\d{3}/.test(c));
             firstName = nameCells[0] || 'Student';
             lastName  = nameCells[1] || '';
           }
         }
 
-        const email     = getCell(row, colMap, 'email') || row.find(c => /@/.test(c)) || `${studentId}@hnu.edu.eg`;
-        const majorRaw  = getCell(row, colMap, 'major') || row.find(c => /CS|CE|EE|IS|IT|MIS|SE/i.test(c)) || 'CS';
+        const email     = (getCell(row, colMap, 'email') || row.find(c => /@/.test(c)) || `${studentId}@hnu.edu.eg`).trim().toLowerCase();
+        const majorRaw  = getCell(row, colMap, 'major') || row.find(c => /Data Science|Multimedia|Robotics|CS|CE|EE|IS|IT|MIS|SE/i.test(c)) || 'CS';
         const majorCode = inferMajor(majorRaw);
         const yearRaw   = getCell(row, colMap, 'year') || row.find(c => /^[1-4]$/.test(String(c))) || '1';
-        const year      = parseInt(yearRaw) || 1;
+        const year      = parseInt(yearRaw, 10) || 1;
 
         try {
-          const hashedPwd = await bcrypt.hash('student123', 10);
-          await User.create({ studentId, firstName, lastName, email, password: hashedPwd, role: 'student', major: majorCode, year });
+          await User.create({
+            studentId,
+            firstName,
+            lastName,
+            email,
+            password: defaultHashedPwd,
+            role: 'student',
+            major: majorCode,
+            year,
+          });
           result.processed++;
           result.details.push({ action: 'Created', studentId, name: `${firstName} ${lastName}`, email, major: majorCode, year });
         } catch (e) {
@@ -380,36 +402,31 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
           result.errors.push(`${studentId}: ${e.message}`);
         }
       }
-    }
-
-    // â”€â”€ MAJOR CHANGE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    else if (detectedType === 'major_change') {
+    } else if (detectedType === 'major_change') {
       for (const row of rows) {
         if (row.length < 2) continue;
         const idCell    = row.find(c => /^\d{8,12}$/.test(c));
-        const majorCell = row.find(c => /^(CS|CE|EE|IS|IT|MIS|SE|ECE)$/i.test(c));
+        const majorCell = row.find(c => /^(Data Science|Multimedia|Robotics & AI|CS|CE|EE|IS|IT|MIS|SE|ECE)$/i.test(c));
         if (!idCell || !majorCell) continue;
 
         const student = await User.findOne({ studentId: idCell, role: 'student' });
         if (!student) { result.skipped++; result.errors.push(`${idCell} not found`); continue; }
 
         const oldMajor = student.major;
-        student.major = majorCell.toUpperCase();
+        const newMajor = inferMajor(majorCell);
+        student.major = newMajor;
         await student.save();
 
-        await Notification.create({
+        await notificationHub.createAndBroadcastOne({
           recipient: student._id, type: 'announcement',
           title: 'Major Change Approved',
-          message: `Your major has been changed from ${oldMajor} to ${majorCell.toUpperCase()} as per the academic office decision.`,
+          message: `Your major has been changed from ${oldMajor} to ${newMajor} as per the academic office decision.`,
           isRead: false,
         });
         result.processed++;
-        result.details.push({ studentId: idCell, from: oldMajor, to: majorCell.toUpperCase() });
+        result.details.push({ studentId: idCell, from: oldMajor, to: newMajor });
       }
-    }
-
-    // â”€â”€ COURSES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    else if (detectedType === 'courses') {
+    } else if (detectedType === 'courses') {
       const headerRowIdx = findHeaderRow(rows);
       const colMap       = buildColMap(rows[headerRowIdx] || []);
       const dataRows     = rows.slice(headerRowIdx + 1);
@@ -417,7 +434,6 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       for (const row of dataRows) {
         if (row.length < 2) continue;
 
-        // Course code: try column map, then pattern scan
         let courseCode = getCell(row, colMap, 'courseCode');
         if (!courseCode) {
           const found = row.find(c => /^[A-Z]{2,4}\d{3,4}[A-Z]?$/i.test(String(c).trim()));
@@ -433,19 +449,22 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
           row.filter(c => c !== courseCode && !/^\d+$/.test(c) && String(c).length > 3)
              .map(c => String(c)).join(' ').slice(0, 80) || courseCode;
 
-        const creditsRaw = getCell(row, colMap, 'credits') || row.find(c => /^[1-6]$/.test(String(c))) || '3';
-        const majorRaw   = getCell(row, colMap, 'major') || row.find(c => /CS|CE|EE|IS|IT|MIS|SE/i.test(String(c))) || 'Shared';
-        const yearRaw    = getCell(row, colMap, 'year') || '1';
-        const semRaw     = getCell(row, colMap, 'semester') || '1';
+        const creditsRaw    = getCell(row, colMap, 'credits') || row.find(c => /^[1-6]$/.test(String(c))) || '3';
+        const majorRaw      = getCell(row, colMap, 'major') || row.find(c => /Data Science|Multimedia|Robotics|Shared|CS|CE|EE|IS|IT|MIS|SE/i.test(String(c))) || 'Shared';
+        const yearRaw       = getCell(row, colMap, 'year') || '1';
+        const semRaw        = getCell(row, colMap, 'semester') || 'Fall';
+        const instructorRaw = getCell(row, colMap, 'instructor') || 'TBA';
 
         try {
           await Course.create({
             courseCode,
             courseName,
-            credits:  parseInt(creditsRaw) || 3,
+            description: courseName,
+            instructor: instructorRaw,
+            credits:  parseInt(creditsRaw, 10) || 3,
             major:    inferMajor(majorRaw),
-            year:     parseInt(yearRaw) || 1,
-            semester: parseInt(semRaw) || 1,
+            year:     parseInt(yearRaw, 10) || 1,
+            semester: normalizeSemester(semRaw),
             status: 'active',
           });
           result.processed++;
@@ -455,10 +474,7 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
           result.errors.push(`${courseCode}: ${e.message}`);
         }
       }
-    }
-
-    // UNKNOWN
-    else {
+    } else {
       result.details.push({
         note: 'Could not determine document type automatically.',
         hint: 'Use the "Document Type" override dropdown and re-upload.',
@@ -466,6 +482,11 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       });
     }
 
+    logAudit(req, {
+      action: 'import.commit',
+      targetType: detectedType,
+      details: { fileName: req.file.originalname, processed: result.processed, skipped: result.skipped },
+    });
     res.json({
       success: true,
       fileName: req.file.originalname,
@@ -474,15 +495,13 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
       textLength: fileText.length,
       ...result,
     });
-
   } catch (error) {
-    console.error('Import error:', error);
-    return res.status(500).json({ message: 'Import failed', error: error.message });
+    return sendError(res, 500, 'Import failed', error);
   }
 });
 
-// ── Preview only — extract text + detected columns without applying ────────
-router.post('/preview', auth, isAdmin, upload.single('file'), async (req, res) => {
+// ── Preview only (superadmin only) ───────────────────────────────────────────
+router.post('/preview', auth, requireSuperAdmin, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ message: 'No file' });
 
@@ -492,7 +511,7 @@ router.post('/preview', auth, isAdmin, upload.single('file'), async (req, res) =
     let text = '', rawRows = [], fileInfo = {};
 
     if (isExcel) {
-      const parsed = parseExcel(req.file.buffer);
+      const parsed = await parseExcel(req.file.buffer);
       text     = parsed.text;
       rawRows  = parsed.rows;
       fileInfo = { fileType: 'excel', sheetName: parsed.sheetName, totalRows: parsed.totalRows };
@@ -528,13 +547,3 @@ router.post('/preview', auth, isAdmin, upload.single('file'), async (req, res) =
 });
 
 module.exports = router;
-
-
-
-
-
-
-
-
-
-

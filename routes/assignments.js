@@ -8,9 +8,43 @@ const Grade = require('../models/Grade');
 const Notification = require('../models/Notification');
 const { auth, isAdmin, isSuperAdmin } = require('../middleware/auth');
 const { sendError } = require('../utils/errorResponse');
-const { uploadToCloudinary, deleteFromCloudinary, isCloudinaryConfigured } = require('../utils/cloudinary');
+const sc = require('../utils/serverCache');
+const notificationHub = require('../utils/notificationHub');
+const { uploadToCloudinary, deleteFromCloudinary, isCloudinaryConfigured, assertStorageAvailable } = require('../utils/cloudinary');
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
+const ALLOWED_EXT_RE = /\.(pdf|doc|docx|ppt|pptx|xls|xlsx|txt|csv|zip|png|jpe?g|webp)$/i;
+const BLOCKED_EXT_RE = /\.(html?|svg|js|mjs|cjs|exe|bat|cmd|sh|ps1|php|dll)$/i;
+const ALLOWED_MIMES = new Set([
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/plain',
+  'text/csv',
+  'application/zip',
+  'application/x-zip-compressed',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const name = file.originalname || '';
+    if (BLOCKED_EXT_RE.test(name)) {
+      return cb(new Error('File type not permitted for security reasons'));
+    }
+    if (ALLOWED_MIMES.has(file.mimetype) || ALLOWED_EXT_RE.test(name)) {
+      return cb(null, true);
+    }
+    return cb(new Error('Unsupported attachment file type'));
+  },
+});
 
 const extractId = (c) => (c._id || c).toString();
 const canAccessCourse = (user, courseId) => {
@@ -19,8 +53,18 @@ const canAccessCourse = (user, courseId) => {
   return assigned.includes(courseId?.toString());
 };
 
-// â”€â”€ Helper: collect all student IDs who have ever been in a course â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// Checks both enrolledCourses (active) AND Grade records (already graded/completed)
+// Can this user (student or staff) view a given course's assignment/file?
+const canViewCourse = async (user, userId, courseId) => {
+  const cid = (courseId?._id || courseId)?.toString();
+  if (!cid) return false;
+  if (isSuperAdmin(user)) return true;
+  if (['admin', 'doctor', 'assistant'].includes(user.role)) return canAccessCourse(user, cid);
+  const enrolled = (user.enrolledCourses || []).map(id => id.toString()).includes(cid);
+  if (enrolled) return true;
+  return !!(await Grade.exists({ student: userId, course: cid }));
+};
+
+// Collect all student IDs who are enrolled in or have grade records for a course
 const getStudentsForCourse = async (courseId) => {
   const [enrolledUsers, grades, courseDoc] = await Promise.all([
     User.find({ role: 'student', enrolledCourses: courseId }, { _id: 1 }).lean(),
@@ -35,7 +79,7 @@ const getStudentsForCourse = async (courseId) => {
   return Array.from(idSet);
 };
 
-// â”€â”€ Helper: fan-out notifications â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Fan-out notifications
 const notifyEnrolledStudents = async ({ courseId, type, title, message, assignmentId = null, materialId = null }) => {
   try {
     const studentIds = await getStudentsForCourse(courseId);
@@ -47,27 +91,28 @@ const notifyEnrolledStudents = async ({ courseId, type, title, message, assignme
       assignment: assignmentId || null,
       material: materialId || null,
     }));
-    await Notification.insertMany(docs, { ordered: false });
+    await notificationHub.createAndBroadcastNotifications(docs);
   } catch (e) {
     console.error('Notification fan-out error:', e.message);
   }
 };
 
-
-// ── GET /assignments/course/:courseId/components — get all assignments for a course as grade components
+// ── GET /assignments/course/:courseId/components ─────────────────────────────
 router.get('/course/:courseId/components', auth, isAdmin, async (req, res) => {
   try {
+    if (!canAccessCourse(req.user, req.params.courseId)) {
+      return res.status(403).json({ message: 'You do not have access to this course' });
+    }
     const assignments = await Assignment.find({ course: req.params.courseId })
       .select('_id title examType isAnnouncement totalMarks deadline semester year studentScores')
       .sort({ deadline: 1 })
       .lean();
-    // Map each assignment to a component descriptor
     const components = assignments.map(a => ({
       assignmentId: a._id,
       name: a.title,
       type: a.examType !== 'none' ? a.examType : 'assignment',
       maxScore: a.totalMarks || 100,
-      weight: a.totalMarks || 100, // default weight = maxScore, can be overridden
+      weight: a.totalMarks || 100,
       deadline: a.deadline,
       semester: a.semester,
       year: a.year,
@@ -79,7 +124,7 @@ router.get('/course/:courseId/components', auth, isAdmin, async (req, res) => {
   }
 });
 
-// ── PATCH /assignments/:id/grade-student — grade a single student on this assignment
+// ── PATCH /assignments/:id/grade-student ─────────────────────────────────────
 router.patch('/:id/grade-student', auth, isAdmin, async (req, res) => {
   try {
     const { studentId, score } = req.body;
@@ -89,34 +134,62 @@ router.patch('/:id/grade-student', auth, isAdmin, async (req, res) => {
     if (!assignment) return res.status(404).json({ message: 'Assignment not found' });
     if (!canAccessCourse(req.user, assignment.course))
       return res.status(403).json({ message: 'You do not have access to this course' });
-    if (score < 0 || score > assignment.totalMarks)
+    const numScore = Number(score);
+    if (Number.isNaN(numScore) || numScore < 0 || numScore > assignment.totalMarks)
       return res.status(400).json({ message: `Score must be between 0 and ${assignment.totalMarks}` });
 
-    // Store score on assignment
     if (!assignment.studentScores) assignment.studentScores = new Map();
     assignment.studentScores.set(studentId, {
-      score: Number(score),
+      score: numScore,
       gradedAt: new Date(),
       gradedBy: req.userId,
     });
     await assignment.save();
 
-    res.json({ message: 'Score saved', assignmentId: assignment._id, studentId, score: Number(score) });
+    // Keep Grade.classwork synced with Assignment.studentScores (non-fatal)
+    try {
+      const gradeDoc = await Grade.findOne({ student: studentId, 'classwork.assignmentId': assignment._id });
+      if (gradeDoc) {
+        const entry = gradeDoc.classwork.find(e => e.assignmentId?.toString() === assignment._id.toString());
+        if (entry) {
+          entry.score = numScore;
+          entry.isGraded = true;
+          entry.gradedAt = new Date();
+          entry.gradedBy = req.userId;
+          gradeDoc.markModified('classwork');
+          await gradeDoc.save();
+        }
+      }
+    } catch (syncErr) {
+      console.warn('Classwork sync warning:', syncErr.message);
+    }
+
+    try {
+      await notificationHub.createAndBroadcastOne({
+        recipient: studentId,
+        type: 'grade',
+        title: `Graded: ${assignment.title}`,
+        message: `You scored ${numScore} / ${assignment.totalMarks}.`,
+        course: assignment.course,
+        assignment: assignment._id,
+      });
+    } catch (notifErr) {
+      console.warn('Grade notification warning:', notifErr.message);
+    }
+
+    res.json({ message: 'Score saved', assignmentId: assignment._id, studentId, score: numScore });
   } catch (e) {
     return sendError(res, 500, 'Error grading student', e);
   }
 });
 
-// ── GET /assignments/my  — student: assignments for all their courses ────────
+// ── GET /assignments/my ──────────────────────────────────────────────────────
 router.get('/my', auth, async (req, res) => {
   try {
     const user = await User.findById(req.userId).select('enrolledCourses').lean();
-
-    // Get course IDs from both enrolledCourses AND Grade records
-    // (grades route removes student from enrolledCourses, so we must check both)
     const grades = await Grade.find({ student: req.userId }, { course: 1 }).lean();
     const courseIdSet = new Set([
-      ...(user.enrolledCourses || []).map(id => id.toString()),
+      ...(user?.enrolledCourses || []).map(id => id.toString()),
       ...grades.map(g => g.course.toString()),
     ]);
 
@@ -134,36 +207,68 @@ router.get('/my', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ GET /assignments/staff  â€” doctor/assistant: their course assignments â”€â”€â”€â”€â”€
+// ── GET /assignments/staff ───────────────────────────────────────────────────
 router.get('/staff', auth, isAdmin, async (req, res) => {
   try {
+    const isPaginated = req.query.page !== undefined || req.query.paginated === '1';
     let query = {};
     if (!isSuperAdmin(req.user)) {
       const assigned = (req.user.assignedCourses || []).map(extractId);
-      if (!assigned.length) return res.json([]);
+      if (!assigned.length) {
+        return res.json(isPaginated ? { items: [], total: 0, page: 1, limit: 25, totalPages: 1 } : []);
+      }
       query.course = { $in: assigned };
     }
-    const assignments = await Assignment.find(query)
-      .populate('course', 'courseCode courseName')
-      .sort({ deadline: 1 })
-      .lean();
-    const safe = assignments.map(({ fileData, ...rest }) => rest);
-    res.json(safe);
+    if (req.query.courseId && req.query.courseId !== 'all') {
+      query.course = req.query.courseId;
+    }
+    if (req.query.q && String(req.query.q).trim()) {
+      const esc = String(req.query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(esc, 'i');
+      query.$or = [{ title: rx }, { description: rx }];
+    }
+
+    if (!isPaginated) {
+      const assignments = await Assignment.find(query)
+        .select('-fileData')
+        .populate('course', 'courseCode courseName')
+        .sort({ deadline: 1 })
+        .lean();
+      return res.json(assignments);
+    }
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+    const [items, total] = await Promise.all([
+      Assignment.find(query).select('-fileData').populate('course', 'courseCode courseName').sort({ deadline: 1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Assignment.countDocuments(query),
+    ]);
+    return res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
   } catch (e) {
     return sendError(res, 500, 'Error fetching assignments', e);
   }
 });
 
-// â”€â”€ GET /assignments/download/:id â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /assignments/download/:id ────────────────────────────────────────────
 router.get('/download/:id', auth, async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.id);
     if (!assignment) return res.status(404).json({ message: 'Assignment not found' });
-    // NEW: Cloudinary redirect
+    if (!(await canViewCourse(req.user, req.userId, assignment.course))) {
+      return res.status(403).json({ message: 'You do not have access to this course' });
+    }
+
+    if (req.query.resolve === '1') {
+      if (assignment.fileUrl && assignment.fileUrl.startsWith('http')) {
+        return res.json({ url: assignment.fileUrl, fileName: assignment.fileName || 'attachment' });
+      }
+      if (!assignment.fileData) return res.status(404).json({ message: 'No file attached to this assignment' });
+      return res.json({ useBlob: true, fileName: assignment.fileName || 'attachment' });
+    }
+
     if (assignment.fileUrl && assignment.fileUrl.startsWith('http')) {
       return res.redirect(302, assignment.fileUrl);
     }
-    // LEGACY: base64
     if (!assignment.fileData) return res.status(404).json({ message: 'No file attached to this assignment' });
     const buffer = Buffer.from(assignment.fileData, 'base64');
     res.setHeader('Content-Type', assignment.fileMimeType || 'application/octet-stream');
@@ -175,11 +280,14 @@ router.get('/download/:id', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ GET /assignments/:id  â€” detail â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── GET /assignments/:id ─────────────────────────────────────────────────────
 router.get('/:id', auth, async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.id).populate('course', 'courseCode courseName').lean();
     if (!assignment) return res.status(404).json({ message: 'Assignment not found' });
+    if (!(await canViewCourse(req.user, req.userId, assignment.course))) {
+      return res.status(403).json({ message: 'You do not have access to this course' });
+    }
     const { fileData, ...safe } = assignment;
     res.json(safe);
   } catch (e) {
@@ -187,7 +295,7 @@ router.get('/:id', auth, async (req, res) => {
   }
 });
 
-// â”€â”€ POST /assignments  â€” create (staff) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── POST /assignments ────────────────────────────────────────────────────────
 router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
   try {
     const {
@@ -231,27 +339,27 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
         assignmentData.fileUrl     = result.url;
         assignmentData.cloudinaryPublicId = result.publicId;
         assignmentData.fileSize    = req.file.size;
-        assignmentData.fileMimeType= req.file.mimetype;
+        assignmentData.fileMimeType = req.file.mimetype;
       } else {
+        assertStorageAvailable();
         assignmentData.fileName    = req.file.originalname;
         assignmentData.filePath    = `assignments/${Date.now()}-${req.file.originalname}`;
         assignmentData.fileSize    = req.file.size;
         assignmentData.fileData    = req.file.buffer.toString('base64');
-        assignmentData.fileMimeType= req.file.mimetype;
+        assignmentData.fileMimeType = req.file.mimetype;
       }
     }
 
     const assignment = await Assignment.create(assignmentData);
 
-    // Fan-out notification
-    const deadlineStr = new Date(deadline).toLocaleDateString('en-GB', { day:'numeric', month:'short', year:'numeric' });
+    const deadlineStr = new Date(deadline).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
     const isExamAnnouncement = assignmentData.isAnnouncement;
     const notifTitle = isExamAnnouncement
-      ? `ًں“… ${examType !== 'none' ? examType.charAt(0).toUpperCase()+examType.slice(1) : 'Exam'} Announcement: ${title}`
-      : `ًں“‌ New Assignment: ${title}`;
+      ? `📅 ${examType !== 'none' ? examType.charAt(0).toUpperCase() + examType.slice(1) : 'Exam'} Announcement: ${title}`
+      : `📝 New Assignment: ${title}`;
     const notifMessage = isExamAnnouncement
-      ? `${courseDoc.courseCode} â€” ${courseDoc.courseName}: ${title} on ${deadlineStr}${materialsCovered ? `. Covers: ${materialsCovered}` : ''}`
-      : `New assignment posted for ${courseDoc.courseCode} â€” ${courseDoc.courseName}. Deadline: ${deadlineStr}`;
+      ? `${courseDoc.courseCode} — ${courseDoc.courseName}: ${title} on ${deadlineStr}${materialsCovered ? `. Covers: ${materialsCovered}` : ''}`
+      : `New assignment posted for ${courseDoc.courseCode} — ${courseDoc.courseName}. Deadline: ${deadlineStr}`;
 
     await notifyEnrolledStudents({
       courseId: course,
@@ -263,10 +371,8 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
 
     const { fileData: _, ...safeAssignment } = assignment.toObject();
 
-    // ── Auto-add classwork entry for assignments, quizzes, and midterms ──────
-    // finals are NOT added to classwork — they live in semesterGrade only.
     const examT = assignmentData.examType || 'none';
-    const isClassworkType = examT !== 'final'; // everything except final goes to classwork
+    const isClassworkType = examT !== 'final';
 
     if (isClassworkType) {
       try {
@@ -276,6 +382,7 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
 
         const studentIds = await getStudentsForCourse(course);
         if (studentIds.length) {
+          const courseDoc2 = await Course.findById(course).select('semester year').lean();
           await Promise.all(studentIds.map(async (sId) => {
             const existing = await Grade.findOne({ student: sId, course });
             if (existing) {
@@ -293,7 +400,6 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
                 await existing.save();
               }
             } else {
-              const courseDoc2 = await Course.findById(course).select('semester year').lean();
               await Grade.create({
                 student:  sId,
                 course,
@@ -322,7 +428,7 @@ router.post('/', auth, isAdmin, upload.single('file'), async (req, res) => {
   }
 });
 
-// â”€â”€ PUT /assignments/:id  â€” update (staff) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── PUT /assignments/:id ─────────────────────────────────────────────────────
 router.put('/:id', auth, isAdmin, upload.single('file'), async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.id);
@@ -335,7 +441,6 @@ router.put('/:id', auth, isAdmin, upload.single('file'), async (req, res) => {
 
     if (req.file) {
       if (isCloudinaryConfigured()) {
-        // Delete old file if exists
         if (assignment.cloudinaryPublicId) await deleteFromCloudinary(assignment.cloudinaryPublicId, assignment.fileMimeType);
         const result = await uploadToCloudinary(req.file.buffer, {
           folder: 'assignments', filename: req.file.originalname, mimetype: req.file.mimetype,
@@ -348,6 +453,7 @@ router.put('/:id', auth, isAdmin, upload.single('file'), async (req, res) => {
         assignment.fileMimeType = req.file.mimetype;
         assignment.fileData = null;
       } else {
+        assertStorageAvailable();
         assignment.fileName = req.file.originalname;
         assignment.filePath = `assignments/${Date.now()}-${req.file.originalname}`;
         assignment.fileSize = req.file.size;
@@ -363,14 +469,18 @@ router.put('/:id', auth, isAdmin, upload.single('file'), async (req, res) => {
   }
 });
 
-// â”€â”€ DELETE /assignments/:id  â€” delete (staff) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── DELETE /assignments/:id ──────────────────────────────────────────────────
 router.delete('/:id', auth, isAdmin, async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.id);
     if (!assignment) return res.status(404).json({ message: 'Assignment not found' });
     if (!canAccessCourse(req.user, assignment.course))
       return res.status(403).json({ message: 'You do not have access to this course' });
+
     await Assignment.findByIdAndDelete(req.params.id);
+    if (assignment.cloudinaryPublicId) {
+      await deleteFromCloudinary(assignment.cloudinaryPublicId, assignment.fileMimeType);
+    }
     res.json({ message: 'Assignment deleted' });
   } catch (e) {
     return sendError(res, 500, 'Error deleting assignment', e);
@@ -379,4 +489,3 @@ router.delete('/:id', auth, isAdmin, async (req, res) => {
 
 router.notifyEnrolledStudents = notifyEnrolledStudents;
 module.exports = router;
-

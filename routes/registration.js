@@ -7,10 +7,13 @@ const express = require('express');
 const router = express.Router();
 const RegistrationPeriod = require('../models/RegistrationPeriod');
 const Course = require('../models/Course');
-const { auth, isAdmin, requireSuperAdmin, isSuperAdmin } = require('../middleware/auth');
+const { auth, requireSuperAdmin } = require('../middleware/auth');
+const { validateBody } = require('../middleware/validate');
+const { createRegistrationSchema } = require('../validation/schemas');
 const { sendError } = require('../utils/errorResponse');
+const sc = require('../utils/serverCache');
 
-// â”€â”€â”€ Helper: Determine current semester from date â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Helper: Determine current semester from date
 const getCurrentSemesterInfo = (date = new Date()) => {
   const month = date.getMonth() + 1;
   const year = date.getFullYear();
@@ -37,22 +40,24 @@ router.get('/current-semester', auth, (req, res) => {
   }
 });
 
-// GET /api/registration/active â€” active period (all roles)
+// GET /api/registration/active — active period (all roles, cached 30s)
 router.get('/active', auth, async (req, res) => {
   try {
-    const now = new Date();
-    const period = await RegistrationPeriod.findOne({
-      isActive: true,
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-    });
+    const period = await sc.getOrSet('registration:active', async () => {
+      const now = new Date();
+      return RegistrationPeriod.findOne({
+        isActive: true,
+        startDate: { $lte: now },
+        endDate: { $gte: now },
+      }).lean();
+    }, sc.TTL.REGISTRATION);
     res.json({ success: true, data: period || null });
   } catch (err) {
     return sendError(res, 500, 'An error occurred', err);
   }
 });
 
-// GET /api/registration â€” all periods (superadmin only)
+// GET /api/registration — all periods (superadmin only)
 router.get('/', auth, requireSuperAdmin, async (req, res) => {
   try {
     const periods = await RegistrationPeriod.find().sort({ startDate: -1 });
@@ -63,7 +68,7 @@ router.get('/', auth, requireSuperAdmin, async (req, res) => {
 });
 
 // POST /api/registration (superadmin only)
-router.post('/', auth, requireSuperAdmin, async (req, res) => {
+router.post('/', auth, requireSuperAdmin, validateBody(createRegistrationSchema), async (req, res) => {
   try {
     const { name, semester, academicYear, startDate, endDate, allowedYears, notes } = req.body;
     if (!name || !semester || !academicYear || !startDate || !endDate) {
@@ -78,6 +83,7 @@ router.post('/', auth, requireSuperAdmin, async (req, res) => {
       isActive: false,
     });
     await period.save();
+    sc.del('registration:');
     res.status(201).json({ success: true, data: period });
   } catch (err) {
     return sendError(res, 500, 'An error occurred', err);
@@ -99,6 +105,7 @@ router.put('/:id', auth, requireSuperAdmin, async (req, res) => {
     if (isActive !== undefined) update.isActive = isActive;
     const period = await RegistrationPeriod.findByIdAndUpdate(req.params.id, update, { new: true });
     if (!period) return res.status(404).json({ success: false, message: 'Period not found' });
+    sc.del('registration:');
     res.json({ success: true, data: period });
   } catch (err) {
     return sendError(res, 500, 'An error occurred', err);
@@ -115,6 +122,7 @@ router.patch('/:id/toggle', auth, requireSuperAdmin, async (req, res) => {
     }
     period.isActive = !period.isActive;
     await period.save();
+    sc.del('registration:');
     res.json({ success: true, data: period });
   } catch (err) {
     return sendError(res, 500, 'An error occurred', err);
@@ -126,6 +134,7 @@ router.delete('/:id', auth, requireSuperAdmin, async (req, res) => {
   try {
     const period = await RegistrationPeriod.findByIdAndDelete(req.params.id);
     if (!period) return res.status(404).json({ success: false, message: 'Period not found' });
+    sc.del('registration:');
     res.json({ success: true, message: 'Period deleted' });
   } catch (err) {
     return sendError(res, 500, 'An error occurred', err);
@@ -148,4 +157,3 @@ router.get('/courses-by-year', auth, requireSuperAdmin, async (req, res) => {
 
 module.exports = router;
 module.exports.getCurrentSemesterInfo = getCurrentSemesterInfo;
-

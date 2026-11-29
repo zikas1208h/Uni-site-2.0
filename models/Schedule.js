@@ -44,7 +44,6 @@ const scheduleSchema = new mongoose.Schema({
   generatedAt:   { type: Date, default: Date.now },
 }, { timestamps: true });
 
-scheduleSchema.index({ student: 1 });
 masterScheduleSchema.index({ semester: 1, year: 1 });
 
 const Schedule       = mongoose.model('Schedule',       scheduleSchema);

@@ -26,7 +26,7 @@ const applyRetakeCap = (total) => calcLetterGradeFromTotal(Math.min(total ?? 0, 
 const classworkEntrySchema = new mongoose.Schema({
   assignmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Assignment', default: null },
   name:         { type: String, required: true },
-  type:         { type: String, enum: ['quiz', 'assignment', 'midterm', 'other'], default: 'assignment' },
+  type:         { type: String, enum: ['quiz', 'assignment', 'midterm', 'practical', 'other'], default: 'assignment' },
   maxScore:     { type: Number, min: 1, default: 100 },
   score:        { type: Number, min: 0, default: null },   // null = not yet graded
   isGraded:     { type: Boolean, default: false },
@@ -63,6 +63,11 @@ const gradeSchema = new mongoose.Schema({
   // CLASSWORK: quizzes + assignments + midterm — raw scores, no letter grade, no GPA
   classwork: { type: [classworkEntrySchema], default: [] },
 
+  // Whether this course requires a practical exam. Mirrors Course.hasPractical and
+  // is set when the semester grade is saved so the pre-save hook can weight/finalize
+  // correctly without an extra DB lookup.
+  hasPractical: { type: Boolean, default: false },
+
   // SEMESTER GRADE: final (+ practical if applicable) — triggers GPA when final is graded
   semesterGrade: { type: semesterGradeSchema, default: () => ({}) },
 
@@ -77,6 +82,7 @@ gradeSchema.pre('save', function (next) {
   const sg = this.semesterGrade;
   if (!sg) return next();
 
+  const requiresPractical = this.hasPractical === true;
   const hasFinal     = sg.finalScore     != null;
   const hasPractical = sg.practicalScore != null;
 
@@ -88,27 +94,28 @@ gradeSchema.pre('save', function (next) {
     return next();
   }
 
-  // Normalize each component to percentage of its max, then weight:
-  //   If course has practical:  final = 60%, practical = 40%  (both required for full grade)
-  //   If no practical:          final = 100%
-  // Either way the total is capped at 100.
-  let total;
-  if (hasPractical && hasFinal) {
-    const finalPct    = (sg.finalScore    / Math.max(sg.finalMaxScore,    1)) * 60;
-    const practPct    = (sg.practicalScore / Math.max(sg.practicalMaxScore, 1)) * 40;
+  // Weighting:
+  //   Practical course:  final = 60%, practical = 40%  (BOTH required to finalize)
+  //   No practical:      final = 100%
+  // Total is capped at 100. Until all required components are in, we show a
+  // running partial total but keep isFinalized=false so GPA is unaffected.
+  let total, isFinalized;
+  if (requiresPractical) {
+    const finalPct = hasFinal     ? (sg.finalScore     / Math.max(sg.finalMaxScore,     1)) * 60 : 0;
+    const practPct = hasPractical ? (sg.practicalScore / Math.max(sg.practicalMaxScore, 1)) * 40 : 0;
     total = Math.min(parseFloat((finalPct + practPct).toFixed(2)), 100);
-  } else if (hasFinal) {
-    // Only final graded so far — show running total but don't finalize until all components in
-    const finalPct = (sg.finalScore / Math.max(sg.finalMaxScore, 1)) * 100;
-    total = Math.min(parseFloat(finalPct.toFixed(2)), 100);
+    isFinalized = hasFinal && hasPractical;   // both components required
   } else {
-    // Only practical, no final yet — running partial
-    const practPct = (sg.practicalScore / Math.max(sg.practicalMaxScore, 1)) * 100;
-    total = Math.min(parseFloat(practPct.toFixed(2)), 100);
+    // Non-practical course — final is the whole grade
+    const finalPct = hasFinal
+      ? (sg.finalScore / Math.max(sg.finalMaxScore, 1)) * 100
+      : (sg.practicalScore / Math.max(sg.practicalMaxScore, 1)) * 100; // defensive
+    total = Math.min(parseFloat(finalPct.toFixed(2)), 100);
+    isFinalized = hasFinal;
   }
 
   sg.totalScore  = total;
-  sg.isFinalized = hasFinal; // GPA updates ONLY when final is graded
+  sg.isFinalized = isFinalized;
 
   if (sg.isFinalized) {
     const result = this.isRetake ? applyRetakeCap(total) : calcLetterGradeFromTotal(total);
